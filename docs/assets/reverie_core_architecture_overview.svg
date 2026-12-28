@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 624" width="1280" height="624" font-family="'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="colStage" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F2922"/>
+      <stop offset="100%" stop-color="#0B1F1A"/>
+    </linearGradient>
+    <linearGradient id="colCore" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0F2544"/>
+      <stop offset="100%" stop-color="#0B1B33"/>
+    </linearGradient>
+    <linearGradient id="colBrain" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22173B"/>
+      <stop offset="100%" stop-color="#171029"/>
+    </linearGradient>
+    <marker id="arrEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#C084FC"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#FBBF24"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1280" height="624" rx="16" fill="url(#bgGrad)"/>
+
+  <!-- Top Header Banner -->
+  <rect x="36" y="22" width="1208" height="74" rx="12" fill="#162033" stroke="#334155" stroke-width="1.5"/>
+  <text x="60" y="53" fill="#F8FAFC" font-size="22" font-weight="800">reverie-core</text>
+  <text x="218" y="53" fill="#38BDF8" font-size="18" font-weight="700">Build a secretary, an assistant, and a partner truly your own.</text>
+  <text x="60" y="78" fill="#94A3B8" font-size="13.5">Zero-Overhead Resident Companion AI (:18090)   ·   stdlib + psutil Only   ·   Paired with engram-kernel-ai (:18080)</text>
+
+  <rect x="1020" y="35" width="204" height="48" rx="9" fill="#0F172A" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="1122" y="55" fill="#7DD3FC" font-size="13" font-weight="700" text-anchor="middle">v0.3.2  ·  Apache-2.0</text>
+  <text x="1122" y="74" fill="#CBD5E1" font-size="12" text-anchor="middle">27 MB Core  ·  0 MB Closed GUI</text>
+
+  <!-- ======================================================================= -->
+  <!-- COLUMN 1: Presence, 2.5D Stage & Private Vault                          -->
+  <!-- ======================================================================= -->
+  <rect x="36" y="116" width="352" height="384" rx="14" fill="url(#colStage)" stroke="#34D399" stroke-width="1.8"/>
+  <text x="58" y="148" fill="#6EE7B7" font-size="17" font-weight="700">1. Presence &amp; 2.5D Stage</text>
+  <text x="58" y="170" fill="#A7F3D0" font-size="12.5">Zero-console Win32 tray   ·   50 Hz lip-sync</text>
+
+  <!-- Card 1A -->
+  <rect x="56" y="188" width="312" height="88" rx="10" fill="#0A1814" stroke="#10B981" stroke-width="1.2"/>
+  <text x="74" y="214" fill="#34D399" font-size="14.5" font-weight="700">2.5D Avatar Stage (/avatar)</text>
+  <text x="74" y="238" fill="#E2E8F0" font-size="12.5">• 50 Hz 5-vowel lip-sync &amp; spring physics</text>
+  <text x="74" y="258" fill="#94A3B8" font-size="12.5">• Built-in 2D fallback &amp; 12 fps game-saver</text>
+
+  <!-- Card 1B -->
+  <rect x="56" y="290" width="312" height="88" rx="10" fill="#0A1814" stroke="#10B981" stroke-width="1.2"/>
+  <text x="74" y="316" fill="#34D399" font-size="14.5" font-weight="700">Native GUI, Hotkeys &amp; C# SDK</text>
+  <text x="74" y="340" fill="#E2E8F0" font-size="12.5">• Zero-browser Tk GUI (0 MB closed) &amp; JA/EN</text>
+  <text x="74" y="360" fill="#94A3B8" font-size="12.5">• Alt+Shift+R/Q/X/A &amp; LipSync50HzPlayer</text>
+
+  <!-- Card 1C -->
+  <rect x="56" y="392" width="312" height="88" rx="10" fill="#172318" stroke="#FBBF24" stroke-width="1.4"/>
+  <text x="74" y="418" fill="#FBBF24" font-size="14.5" font-weight="700">Private Local Vault (Gitignored)</text>
+  <text x="74" y="442" fill="#E2E8F0" font-size="12.5">• Custom 26-layer rigs &amp; episodes.db local</text>
+  <text x="74" y="462" fill="#FDE68A" font-size="12.5">• managed_mods/*.aimod (private_local)</text>
+
+  <!-- ======================================================================= -->
+  <!-- COLUMN 2: Resident Partner Core (:18090)                                -->
+  <!-- ======================================================================= -->
+  <rect x="440" y="116" width="400" height="384" rx="14" fill="url(#colCore)" stroke="#38BDF8" stroke-width="1.8"/>
+  <text x="464" y="148" fill="#7DD3FC" font-size="17" font-weight="700">2. Resident Partner Core (:18090)</text>
+  <text x="464" y="170" fill="#BAE6FD" font-size="12.5">26.65 MB private RAM   ·   Async System-1 / System-2</text>
+
+  <!-- Card 2A -->
+  <rect x="462" y="188" width="356" height="88" rx="10" fill="#091526" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="480" y="214" fill="#38BDF8" font-size="14.5" font-weight="700">Perception &amp; Tunable Privacy</text>
+  <text x="480" y="238" fill="#E2E8F0" font-size="12.5">• Win32 focus, idle state &amp; BuildLogWatcher</text>
+  <text x="480" y="258" fill="#94A3B8" font-size="12.5">• 0.004 ms fast precheck &amp; verbal TTL unlock</text>
+
+  <!-- Card 2B -->
+  <rect x="462" y="290" width="356" height="88" rx="10" fill="#091526" stroke="#38BDF8" stroke-width="1.4"/>
+  <text x="480" y="316" fill="#38BDF8" font-size="14.5" font-weight="700">Dual-Brain Orchestrator &amp; Preemption</text>
+  <text x="480" y="340" fill="#E2E8F0" font-size="12.5">• System-1 instant voice + System-2 async jobs</text>
+  <text x="480" y="360" fill="#94A3B8" font-size="12.5">• P2 -&gt; P0 preemption in 38.82 ms &amp; Barge-In</text>
+
+  <!-- Card 2C -->
+  <rect x="462" y="392" width="356" height="88" rx="10" fill="#091526" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="480" y="418" fill="#38BDF8" font-size="14.5" font-weight="700">3-Tier Safe Agency &amp; ModGovernor</text>
+  <text x="480" y="442" fill="#E2E8F0" font-size="12.5">• L0 silent learn  ·  L1 whisper  ·  L2 rollback</text>
+  <text x="480" y="462" fill="#94A3B8" font-size="12.5">• 4-layer mod sandbox with 1-click .trash undo</text>
+
+  <!-- ======================================================================= -->
+  <!-- COLUMN 3: Brain & Senses (:18080 + Async Workers)                       -->
+  <!-- ======================================================================= -->
+  <rect x="892" y="116" width="352" height="384" rx="14" fill="url(#colBrain)" stroke="#C084FC" stroke-width="1.8"/>
+  <text x="914" y="148" fill="#E9D5FF" font-size="17" font-weight="700">3. Brain &amp; Senses (:18080)</text>
+  <text x="914" y="170" fill="#D8B4FE" font-size="12.5">Zero embedded weights   ·   Loopback HTTP / SSE</text>
+
+  <!-- Card 3A -->
+  <rect x="912" y="188" width="312" height="88" rx="10" fill="#140D24" stroke="#C084FC" stroke-width="1.2"/>
+  <text x="930" y="214" fill="#E9D5FF" font-size="14.5" font-weight="700">engram-kernel-ai (:18080 Brain)</text>
+  <text x="930" y="238" fill="#E2E8F0" font-size="12.5">• 48 TOPS NPU / GPU / CPU resident core</text>
+  <text x="930" y="258" fill="#94A3B8" font-size="12.5">• Streaming TTS, 55 ms OCR &amp; 50 Hz SSE</text>
+
+  <!-- Card 3B -->
+  <rect x="912" y="290" width="312" height="88" rx="10" fill="#140D24" stroke="#C084FC" stroke-width="1.2"/>
+  <text x="930" y="316" fill="#E9D5FF" font-size="14.5" font-weight="700">System-2 Background Workers</text>
+  <text x="930" y="340" fill="#E2E8F0" font-size="12.5">• Async log diagnosis &amp; deep research</text>
+  <text x="930" y="360" fill="#94A3B8" font-size="12.5">• TurnTakingCallbackGate waits for pause</text>
+
+  <!-- Card 3C -->
+  <rect x="912" y="392" width="312" height="88" rx="10" fill="#140D24" stroke="#C084FC" stroke-width="1.2"/>
+  <text x="930" y="418" fill="#E9D5FF" font-size="14.5" font-weight="700">Standalone Preview &amp; Clean Export</text>
+  <text x="930" y="442" fill="#E2E8F0" font-size="12.5">• Demo mode runs even without :18080</text>
+  <text x="930" y="462" fill="#94A3B8" font-size="12.5">• Zero-PII sanitizer isolates OSS &amp; persona</text>
+
+  <!-- ======================================================================= -->
+  <!-- CLEAN ORTHOGONAL CONNECTORS IN GUTTERS                                  -->
+  <!-- ======================================================================= -->
+  <!-- Col 1 <-> Col 2 -->
+  <line x1="440" y1="232" x2="394" y2="232" stroke="#34D399" stroke-width="2.4" marker-end="url(#arrEmerald)"/>
+  <line x1="388" y1="334" x2="434" y2="334" stroke="#38BDF8" stroke-width="2.4" marker-end="url(#arrSky)"/>
+
+  <!-- Col 2 <-> Col 3 -->
+  <line x1="840" y1="232" x2="886" y2="232" stroke="#C084FC" stroke-width="2.4" marker-end="url(#arrViolet)"/>
+  <line x1="892" y1="334" x2="846" y2="334" stroke="#38BDF8" stroke-width="2.4" marker-end="url(#arrSky)"/>
+  <line x1="840" y1="436" x2="886" y2="436" stroke="#38BDF8" stroke-width="2.4" marker-end="url(#arrSky)"/>
+
+  <!-- Bottom Sleep Memory Crystallization Loop (Col 2/3 -> Col 1 Vault) -->
+  <path d="M 1068 500 L 1068 534 L 212 534 L 212 506" fill="none" stroke="#FBBF24" stroke-width="2.2" stroke-dasharray="7,5" marker-end="url(#arrAmber)"/>
+  <rect x="415" y="519" width="450" height="28" rx="14" fill="#131C2E" stroke="#FBBF24" stroke-width="1.2"/>
+  <text x="640" y="538" fill="#FDE68A" font-size="12.5" font-weight="700" text-anchor="middle">Idle Sleep Crystallization Loop   (Episodes  -&gt;  Private Local .aimod)</text>
+
+  <!-- ======================================================================= -->
+  <!-- BOTTOM KPI STRIP (4 Clean Metric Cards)                                 -->
+  <!-- ======================================================================= -->
+  <rect x="36" y="562" width="287" height="44" rx="10" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="52" y="589" fill="#34D399" font-size="15" font-weight="800">26.65 MB</text>
+  <text x="135" y="588" fill="#CBD5E1" font-size="12.5">Resident RAM (0.00% Idle)</text>
+
+  <rect x="343" y="562" width="287" height="44" rx="10" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="361" y="589" fill="#38BDF8" font-size="15" font-weight="800">50 Hz</text>
+  <text x="418" y="588" fill="#CBD5E1" font-size="12.5">2.5D Lip-Sync Avatar Stage</text>
+
+  <rect x="650" y="562" width="287" height="44" rx="10" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="668" y="589" fill="#C084FC" font-size="15" font-weight="800">38.82 ms</text>
+  <text x="751" y="588" fill="#CBD5E1" font-size="12.5">P2 -&gt; P0 Voice Preemption</text>
+
+  <rect x="957" y="562" width="287" height="44" rx="10" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="975" y="589" fill="#FBBF24" font-size="15" font-weight="800">0.004 ms</text>
+  <text x="1058" y="588" fill="#CBD5E1" font-size="12.5">Tunable Privacy Precheck</text>
+</svg>
