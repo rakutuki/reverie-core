@@ -1,0 +1,56 @@
+# Runtime state, episode databases, and managed .aimod vaults (NEVER commit)
+runtime/
+managed_mods/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.aimod/
+*.aimod
+*.egm
+
+# Model weights, caches, and binaries
+.cache/
+*.xml
+*.bin
+*.blob
+*.safetensors
+*.onnx
+*.gguf
+*.dll
+*.exe
+*.pdb
+*.pyd
+*.so
+
+# Python / uv environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Local configs, private vaults, user-specific avatar packs, logs, and OS metadata
+avatars/
+private_vault/
+user_data/
+*.local.json
+*.local.yaml
+*.local.toml
+*.png
+*.webp
+*.jpg
+*.vrm
+*.glb
+*.log
+.env
+.env.*
+Thumbs.db
+.DS_Store

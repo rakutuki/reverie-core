@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reverie Avatar</title>
+<style>
+:root{--fg:#e8ecf6;--mut:#8f9ab3;--acc:#7aa8ff;--glass:rgba(16,20,30,.72);--line:rgba(255,255,255,.12)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;font:13px/1.4 "Segoe UI",system-ui,sans-serif;color:var(--fg);user-select:none}
+body.bg-dark{background:radial-gradient(120% 90% at 50% 20%,#1b2236 0%,#0b0e16 70%)}
+body.bg-transparent{background:transparent}
+body.bg-green{background:#00b140}
+body.bg-blue{background:#0047ff}
+#stageWrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+#stageCanvas{height:100%;width:100%;object-fit:contain;display:block}
+#toolbar{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;padding:6px 10px;border:1px solid var(--line);border-radius:12px;background:var(--glass);backdrop-filter:blur(8px);max-width:96vw;z-index:5}
+#toolbar label{display:flex;align-items:center;gap:4px;color:var(--mut);font-size:12px}
+select,input[type=text],button,a.btn{font:inherit;color:var(--fg);background:rgba(255,255,255,.07);border:1px solid var(--line);border-radius:8px;padding:4px 8px;outline:none}
+select option{background:#151a26;color:var(--fg)}
+button,a.btn{cursor:pointer;text-decoration:none}
+button:hover,a.btn:hover{background:rgba(122,168,255,.22)}
+button:disabled{opacity:.5;cursor:default}
+select:focus,input:focus,button:focus-visible{border-color:var(--acc)}
+#badges{position:fixed;top:10px;left:10px;display:flex;flex-direction:column;gap:6px;align-items:flex-start;z-index:5}
+.badge{padding:2px 9px;border-radius:999px;font-size:11px;border:1px solid var(--line);background:var(--glass);color:var(--mut)}
+.badge.warn{color:#ffd37a;border-color:rgba(255,211,122,.5)}
+.badge.ok{color:#8be6a8}
+#subtitle{position:fixed;left:50%;bottom:78px;transform:translateX(-50%);max-width:min(720px,92vw);padding:9px 16px;border-radius:16px;background:rgba(14,18,28,.82);border:1px solid var(--line);font-size:15px;line-height:1.5;text-align:center;z-index:4;pointer-events:none;transition:opacity .25s;white-space:pre-wrap}
+#subtitle[hidden]{display:block;opacity:0}
+#chatBar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;gap:6px;width:min(720px,94vw);padding:6px;border:1px solid var(--line);border-radius:14px;background:var(--glass);backdrop-filter:blur(8px);z-index:5}
+#chatInput{flex:1;min-width:0;user-select:text}
+body.clean #toolbar,body.clean #chatBar,body.clean #badges{display:none}
+body.clean #subtitle{bottom:26px}
+[hidden]{display:none!important}
+#subtitle[hidden]{display:block!important}
+</style>
+</head>
+<body class="bg-dark">
+<div id="stageWrap"><canvas id="stageCanvas" width="832" height="1248"></canvas></div>
+<div id="badges">
+  <span class="badge" id="badgeMode">procedural_2d</span>
+  <span class="badge warn" id="badgePower" hidden>POWER SAVER 12fps</span>
+  <span class="badge" id="badgeLink">link: connecting</span>
+</div>
+<div id="subtitle" hidden></div>
+<div id="toolbar">
+  <label>Outfit <select id="selOutfit"></select></label>
+  <label>BG <select id="selBg">
+    <option value="dark">dark</option><option value="transparent">transparent</option>
+    <option value="green">green</option><option value="blue">blue</option></select></label>
+  <label><input type="checkbox" id="chkHead" checked> Headdress</label>
+  <label>Mode <select id="selMode">
+    <option value="auto">auto</option><option value="layered_25d">layered_25d</option>
+    <option value="procedural_2d">procedural_2d</option></select></label>
+  <button type="button" id="btnDemo" title="Trigger standalone 50Hz lip-sync demo">Test 50Hz Lip-Sync Demo</button>
+  <a class="btn" href="/hud" id="lnkHud">HUD</a>
+</div>
+<form id="chatBar" autocomplete="off">
+  <input type="text" id="chatInput" placeholder="Say something... (H: clean mode)" maxlength="2000">
+  <button type="submit" id="btnSend">Send</button>
+  <button type="button" id="btnScreen" title="Ask about the current screen">Screen Ask</button>
+  <button type="button" id="btnStop" title="Stop speech">Barge-In</button>
+</form>
+
+<script>
+"use strict";
+/* ===== helpers ===== */
+const $ = id => document.getElementById(id);
+const RAD = Math.PI / 180;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const damp = (rate, dt) => 1 - Math.exp(-rate * dt);
+const cv = $("stageCanvas"), ctx = cv.getContext("2d");
+const eb = document.createElement("canvas"), ectx = eb.getContext("2d");
+const CW = 832, PH = 1248;
+const SCR_W = 1920, SCR_H = 1080;
+const OUTFITS = ["maid", "hoodie", "yukata", "navy_dress", "fantasy", "bikini"];
+const BGS = ["dark", "transparent", "green", "blue"];
+const MODES = ["auto", "layered_25d", "procedural_2d"];
+
+/* ===== app state ===== */
+const A = {
+  mode: "procedural_2d", layeredAvail: false, layers: [], rig: {}, power: false,
+  cfg: { outfit: "maid", background: "dark", headdress: true, mode: "auto" }
+};
+
+/* ===== animation state ===== */
+const V = {
+  t: 0, br: 0, headRot: 0, headVel: 0, headAcc: 0, hdx: 0, hdy: 0,
+  cL: 0, cR: 0, blinkT: -1, winkSide: 0, nextBlink: 2,
+  gx: 0, gy: 0, gazeUntil: 0, igx: 0, igy: 0, sacc: 1, eyeX: 0, eyeY: 0,
+  mouth: 0, mouthT: 0, vowel: "n", vowelT: "n", sx: 1, sy: 1,
+  starTimer: 0, emoName: "neutral", emoUntil: 0
+};
+const NEUTRAL = { blush: .12, brow: 0, asym: 0, tilt: 0, cap: 1, sweat: 0, star: 0 };
+const EMO = {
+  neutral: {},
+  warm: { blush: .7, brow: .1, tilt: 1.2, cap: .95 },
+  gentle: { blush: .38, brow: -.15, tilt: 1.8, cap: .88 },
+  cheerful: { blush: .5, brow: .6, tilt: -1, cap: 1 },
+  proud: { blush: .2, brow: .4, tilt: -2.3, cap: .88 },
+  curious: { blush: .05, brow: .5, asym: .6, tilt: 3, cap: 1 },
+  sleepy: { blush: .3, brow: -.3, tilt: 2.6, cap: .42 },
+  worried: { blush: 0, brow: -.55, tilt: 1.5, cap: 1, sweat: 1 }
+};
+let emoT = Object.assign({}, NEUTRAL), emoC = Object.assign({}, NEUTRAL);
+
+/* hair springs: 2nd order spring-damper, angles in degrees (relative to head frame) */
+const HAIR = [
+  { x: 0, v: 0, k: 44.0, c: 5.2, i: .018, g: .84 },   /* side L */
+  { x: 0, v: 0, k: 39.5, c: 4.9, i: .018, g: .84 },   /* side R */
+  { x: 0, v: 0, k: 26.0, c: 4.5, i: .014, g: .62 }    /* back   */
+];
+const INERTIA_GAIN = 24;
+
+/* ===== toast / subtitle ===== */
+const subEl = $("subtitle");
+let subHideAt = 0, subSpeech = false;
+function showSub(text, speech) {
+  if (!text) return;
+  subEl.textContent = text; subEl.hidden = false; subSpeech = !!speech; subHideAt = 0;
+  if (!speech) subHideAt = performance.now() + 3000;
+}
+function toast(msg) { if (!subSpeech) showSub(msg, false); }
+function hideSub() { subEl.hidden = true; subSpeech = false; subHideAt = 0; }
+
+/* ===== image cache ===== */
+const C = {}, PR = {};
+const assetUrl = f => "/v1/avatar/assets/" + encodeURIComponent(f);
+function loadImg(f) {
+  if (!f) return Promise.resolve(null);
+  if (PR[f]) return PR[f];
+  return PR[f] = new Promise(res => {
+    const im = new Image();
+    im.onload = () => { C[f] = im; res(im); };
+    im.onerror = () => { C[f] = false; res(null); };
+    im.src = assetUrl(f);
+  });
+}
+function im(f) {
+  if (!f) return null;
+  const v = C[f];
+  if (v) return v;
+  if (v === undefined) loadImg(f);
+  return null;
+}
+const norm = f => String(f).split("/").pop().replace(/\.png$/i, "").replace(/^\d+[a-z]?_/i, "").toLowerCase();
+function resolve(cands) {
+  const L = A.layers;
+  if (!L.length) return cands[0] + ".png";
+  for (const n of cands) { const h = L.find(f => norm(f) === n); if (h) return h; }
+  for (const n of cands) { const h = L.find(f => norm(f).includes(n)); if (h) return h; }
+  return null;
+}
+const FX = {
+  sclera: "03a_sclera.png", iris: "03b_iris.png", lashO: "04_eyelashes_open.png",
+  lashC: "04_eyelashes_closed.png", brows: "05_eyebrows.png", mSmile: "06_mouth_smile.png",
+  mA: "06_mouth_open.png", mI: "06_mouth_i.png", mU: "06_mouth_u.png", mE: "06_mouth_e.png",
+  mO: "06_mouth_o.png", choker: "09_choker.png", head: "08_headdress.png"
+};
+
+/* ===== layered_25d setup ===== */
+const LY = { ok: false, w: 1664, h: 2496, k: 1, s: .5, f: {}, pv: null };
+let layersP = null, ofCache = {};
+function rigPt(n, d) {
+  const pv = A.rig && A.rig.pivots && A.rig.pivots[n];
+  const a = Array.isArray(pv) ? pv : (A.rig && A.rig[n]);
+  return Array.isArray(a) && a.length >= 2 && isFinite(a[0]) && isFinite(a[1]) ? [+a[0], +a[1]] : d;
+}
+function ensureLayers() {
+  if (layersP) return layersP;
+  layersP = (async () => {
+    const faceF = resolve(["head_face"]);
+    const face = await loadImg(faceF);
+    if (!face) return false;
+    LY.face = face; LY.w = face.naturalWidth; LY.h = face.naturalHeight;
+    const u = LY.w / 832;               /* rig space 1664x2496 -> u = IMG_W / 832 */
+    LY.k = u / 2;                       /* factor from rig coordinates to image pixels */
+    LY.pv = {
+      neck: rigPt("neck", [832, 539]), foot: rigPt("foot", [832, 2346]),
+      back: rigPt("back_hair", [832, 460]), sl: rigPt("side_hair_l", [706, 405]),
+      sr: rigPt("side_hair_r", [938, 405]), mouth: rigPt("mouth", [831, 486]),
+      il: rigPt("iris_l", [769, 400]), ir: rigPt("iris_r", [891, 399])
+    };
+    LY.f = {
+      hairB: resolve(["hair_back", "back_hair", "hair_rear"]),
+      hairL: resolve(["hair_side_l", "hair_side_left", "side_hair_l", "side_hair_left"]),
+      hairR: resolve(["hair_side_r", "hair_side_right", "side_hair_r", "side_hair_right"]),
+      bodyMin: resolve(["body_minimal"]), bodyBik: resolve(["body_bikini"])
+    };
+    await Promise.all(Object.values(FX).concat(Object.values(LY.f)).map(loadImg));
+    LY.ok = true;
+    return true;
+  })().then(ok => { if (!ok) layersP = null; return ok; });
+  return layersP;
+}
+function outfitFile(o) {
+  if (!(o in ofCache)) ofCache[o] = resolve(["outfit_" + o]);
+  return ofCache[o];
+}
+function resizeCanvas() {
+  const h = A.mode === "layered_25d" && LY.ok ? Math.round(CW * LY.h / LY.w) : PH;
+  if (cv.width !== CW) cv.width = CW;
+  if (cv.height !== h) cv.height = h;
+  eb.width = cv.width; eb.height = cv.height;
+  LY.s = cv.width / LY.w;
+}
+async function applyMode() {
+  const want = A.cfg.mode || "auto";
+  const wantLayered = want === "layered_25d" || (want === "auto" && A.layeredAvail);
+  let m = "procedural_2d";
+  if (wantLayered) {
+    const ok = await ensureLayers();
+    if (ok) m = "layered_25d";
+    else if (want === "layered_25d") toast("layered_25d unavailable, using procedural_2d");
+  }
+  A.mode = m;
+  resizeCanvas();
+  $("badgeMode").textContent = m + (want === "auto" ? " (auto)" : "");
+}
+
+/* ===== config / state sync ===== */
+function fillOutfits(extra) {
+  const sel = $("selOutfit"), cur = A.cfg.outfit;
+  const list = OUTFITS.slice();
+  (extra || []).forEach(o => { o = typeof o === "string" ? o : (o && (o.id || o.name)); if (o && !list.includes(o)) list.push(o); });
+  if (cur && !list.includes(cur)) list.push(cur);
+  sel.textContent = "";
+  list.forEach(o => { const op = document.createElement("option"); op.value = o; op.textContent = o; sel.appendChild(op); });
+  sel.value = cur;
+}
+function syncUi() {
+  if (![...$("selOutfit").options].some(o => o.value === A.cfg.outfit)) fillOutfits();
+  $("selOutfit").value = A.cfg.outfit;
+  $("selBg").value = BGS.includes(A.cfg.background) ? A.cfg.background : "dark";
+  $("chkHead").checked = !!A.cfg.headdress;
+  $("selMode").value = MODES.includes(A.cfg.mode) ? A.cfg.mode : "auto";
+  document.body.classList.remove("bg-dark", "bg-transparent", "bg-green", "bg-blue");
+  document.body.classList.add("bg-" + (BGS.includes(A.cfg.background) ? A.cfg.background : "dark"));
+}
+function setPower(v) {
+  A.power = !!v;
+  $("badgePower").hidden = !A.power;
+}
+function mergeCfg(c) {
+  if (!c || typeof c !== "object") return false;
+  const old = A.cfg.mode;
+  if (typeof c.outfit === "string") A.cfg.outfit = c.outfit;
+  const bg = c.obs_chroma_bg !== undefined ? c.obs_chroma_bg : (c.background !== undefined ? c.background : c.bg);
+  if (typeof bg === "string") A.cfg.background = bg;
+  const hd = c.headdress !== undefined ? c.headdress : c.show_headdress;
+  if (hd !== undefined) A.cfg.headdress = !!hd;
+  const rm = c.render_mode !== undefined ? c.render_mode : c.mode;
+  if (typeof rm === "string") A.cfg.mode = rm;
+  return old !== A.cfg.mode;
+}
+function applyState(st) {
+  if (!st || typeof st !== "object") return;
+  A.layeredAvail = !!st.layered_25d_available;
+  A.layers = (Array.isArray(st.available_layers) ? st.available_layers : [])
+    .map(x => typeof x === "string" ? x : (x && (x.filename || x.file || x.name))).filter(Boolean);
+  A.rig = st.rig && typeof st.rig === "object" ? st.rig : {};
+  const c = Object.assign({}, st.config || {});
+  if (c.render_mode === undefined && c.mode === undefined && typeof st.mode === "string") c.render_mode = st.mode;
+  mergeCfg(c);
+  fillOutfits(st.available_outfits);
+  if (st.power_saver_active !== undefined) setPower(st.power_saver_active);
+  syncUi();
+}
+async function api(path, body) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    if (!r.ok) { toast(path + " failed (" + r.status + ")"); return null; }
+    return await r.json().catch(() => ({}));
+  } catch (e) { toast(path + " unreachable"); return null; }
+}
+async function postConfig(part) {
+  const modeChanged = mergeCfg(part);
+  syncUi();
+  if (modeChanged) applyMode();
+  const r = await api("/v1/avatar/config", {
+    outfit: A.cfg.outfit, obs_chroma_bg: A.cfg.background, headdress: A.cfg.headdress, render_mode: A.cfg.mode
+  });
+  if (r && r.config && mergeCfg(r.config)) applyMode();
+  if (r && r.config) syncUi();
+}
+$("selOutfit").addEventListener("change", e => postConfig({ outfit: e.target.value }));
+$("selBg").addEventListener("change", e => postConfig({ background: e.target.value }));
+$("chkHead").addEventListener("change", e => postConfig({ headdress: e.target.checked }));
+$("selMode").addEventListener("change", e => postConfig({ mode: e.target.value }));
+
+/* ===== emotion / gaze ===== */
+function setEmotion(name) {
+  name = String(name || "").toLowerCase();
+  if (!(name in EMO)) return;
+  emoT = Object.assign({}, NEUTRAL, EMO[name]);
+  V.emoName = name;
+  V.emoUntil = name === "neutral" ? 0 : performance.now() + 30000;
+  if (name === "cheerful") V.starTimer = 1.8;
+}
+function setGaze(xy) {
+  if (!Array.isArray(xy) || xy.length < 2) return;
+  const x = +xy[0], y = +xy[1];
+  if (!isFinite(x) || !isFinite(y)) return;
+  let nx, ny;
+  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) { nx = x * 2 - 1; ny = y * 2 - 1; }
+  else { nx = x / SCR_W * 2 - 1; ny = y / SCR_H * 2 - 1; }
+  V.gx = clamp(nx, -1, 1); V.gy = clamp(ny, -1, 1);
+  V.gazeUntil = performance.now() + 3500;
+}
+
+/* ===== lip-sync engine ===== */
+const LS = { utts: new Map(), cur: null, t0: 0, end: 0, gpeak: .2, played: new Set() };
+function mapVowel(v) {
+  const s = String(v == null ? "" : v).toLowerCase();
+  if (s === "aa" || s === "a") return "a";
+  if (s === "ii" || s === "i") return "i";
+  if (s === "uu" || s === "u") return "u";
+  if (s === "ee" || s === "e") return "e";
+  if (s === "oo" || s === "o") return "o";
+  if (s === "sil" || s === "n" || s === "") return "n";
+  const c = s[0];
+  return "aiueo".includes(c) ? c : "n";
+}
+function parsePeaks(raw, durMs) {
+  const out = [];
+  if (!Array.isArray(raw)) return out;
+  raw.forEach((e, i) => {
+    let v, t = 0;
+    if (typeof e === "string") { v = e; t = i * durMs / raw.length; }
+    else if (Array.isArray(e)) { t = +e[0]; v = e[1]; }
+    else if (e && typeof e === "object") {
+      v = e.viseme !== undefined ? e.viseme : (e.v !== undefined ? e.v : (e.label !== undefined ? e.label : e.vowel));
+      if (e.t_ms !== undefined) t = +e.t_ms;
+      else if (e.time_ms !== undefined) t = +e.time_ms;
+      else if (e.ms !== undefined) t = +e.ms;
+      else if (e.frame !== undefined || e.index !== undefined || e.idx !== undefined) t = +(e.frame !== undefined ? e.frame : e.index !== undefined ? e.index : e.idx) * 20;
+      else if (e.t !== undefined || e.time !== undefined) {
+        const s = +(e.t !== undefined ? e.t : e.time);
+        t = durMs > 0 && s <= durMs / 1000 * 1.01 + .05 ? s * 1000 : s;
+      }
+    }
+    if (isFinite(t)) out.push({ t, v: mapVowel(v) });
+  });
+  return out.sort((a, b) => a.t - b.t);
+}
+function pushChunk(p, g) {
+  const meta = g("audio_meta") || {};
+  const env = Array.isArray(meta.rms_envelope_50hz) ? meta.rms_envelope_50hz.map(Number).filter(isFinite) : [];
+  let dur = env.length * 20;
+  if (!dur) dur = +meta.duration_ms || 0;
+  const peaks = parsePeaks(meta.viseme_peaks, dur || 400);
+  if (!dur && peaks.length) dur = peaks[peaks.length - 1].t + 120;
+  const utt = String(g("utterance_id") != null ? g("utterance_id") : "u0");
+  const idx = +g("chunk_index") || 0;
+  const key = utt + "#" + idx;
+  const text = g("committed_text");
+  const delta = g("tts_commit_delta");
+  if (typeof text === "string" && text) showSub(text, true);
+  else if (typeof delta === "string" && delta) {
+    if (LS.subUtt !== utt) { LS.subText = ""; LS.subUtt = utt; }
+    LS.subText = (LS.subText || "") + delta;
+    showSub(LS.subText, true);
+  }
+  if (typeof text === "string" && text) { LS.subUtt = utt; LS.subText = text; }
+  if (!dur || LS.played.has(key)) return;
+  LS.played.add(key);
+  if (LS.played.size > 512) LS.played.delete(LS.played.values().next().value);
+  let u = LS.utts.get(utt);
+  if (!u) { u = { chunks: new Map(), last: performance.now(), final: false }; LS.utts.set(utt, u); }
+  u.last = performance.now();
+  if (g("is_final") || g("final") || g("last")) u.final = true;
+  u.chunks.set(idx, { env, peaks, dur, peak: env.length ? Math.max.apply(null, env) : 0 });
+}
+function takeChunk(now) {
+  for (const [id, u] of LS.utts) {
+    if (u.chunks.size) {
+      const idx = Math.min.apply(null, [...u.chunks.keys()]);
+      LS.cur = u.chunks.get(idx); u.chunks.delete(idx);
+      LS.gpeak = Math.max(LS.gpeak * .9, LS.cur.peak, .05);
+      LS.t0 = LS.end > 0 && now - LS.end < 120 ? LS.end : now;
+      return true;
+    }
+    if (u.final || LS.utts.size > 1 || now - u.last > 1500) LS.utts.delete(id);
+    else break;
+  }
+  return false;
+}
+function lipClear() {
+  LS.utts.clear(); LS.cur = null; LS.end = 0; LS.gpeak = .2;
+  V.mouthT = 0; V.vowelT = "n";
+}
+function speaking() { return !!LS.cur || [...LS.utts.values()].some(u => u.chunks.size); }
+function lipSample(now) {
+  for (let g = 0; g < 8; g++) {
+    if (!LS.cur && !takeChunk(now)) return null;
+    const c = LS.cur, el = now - LS.t0;
+    if (el >= c.dur) { LS.end = LS.t0 + c.dur; LS.cur = null; continue; }
+    let open, vow = "n";
+    if (c.env.length) {
+      const rms = c.env[Math.min(c.env.length - 1, Math.floor(el / 20))];
+      open = Math.pow(clamp(rms / Math.max(.12, LS.gpeak), 0, 1), .85);
+    } else open = 0;
+    for (const p of c.peaks) { if (p.t <= el) vow = p.v; else break; }
+    if (!c.env.length) open = vow === "n" ? 0 : .6;
+    else if (!c.peaks.length) vow = open > .2 ? "a" : "n";
+    else if (vow !== "n") open = Math.max(open, .3);
+    return { open, vow };
+  }
+  return null;
+}
+
+/* ===== SSE ===== */
+function onEvt(type, d) {
+  if (!d || typeof d !== "object") d = { value: d };
+  const p = (d.payload && typeof d.payload === "object" && d.payload) || (d.data && typeof d.data === "object" && d.data) || d;
+  const g = k => p[k] !== undefined ? p[k] : d[k];
+  type = String(type || d.type || d.event || d.kind || "");
+  if (type === "tts_stop" || type === "barge_in" || type === "stop_tts") {
+    lipClear();
+    if (subSpeech) { subSpeech = false; subHideAt = performance.now() + 1200; }
+    return;
+  }
+  if (type === "tts_speech_chunk" || g("audio_meta")) pushChunk(p, g);
+  const xy = g("gaze_target_xy");
+  if (xy) setGaze(xy);
+  let emo = g("emotion_hint");
+  if (emo === undefined && (type === "emotion" || type === "emotion_hint")) emo = g("emotion") !== undefined ? g("emotion") : (g("hint") !== undefined ? g("hint") : g("name"));
+  if (emo === undefined && typeof g("emotion") === "string") emo = g("emotion");
+  if (emo && typeof emo === "object") emo = emo.name || emo.label;
+  if (typeof emo === "string") setEmotion(emo);
+  if (type === "avatar_state_change" || type === "state_change") {
+    if (g("power_saver_active") !== undefined) setPower(g("power_saver_active"));
+    const c = Object.assign({}, g("config") || {});
+    ["outfit", "background", "bg", "headdress", "show_headdress", "mode"].forEach(k => { if (g(k) !== undefined && c[k] === undefined) c[k] = g(k); });
+    const modeChanged = mergeCfg(c);
+    syncUi();
+    if (modeChanged) applyMode();
+  }
+}
+const EVT_NAMES = ["tts_speech_chunk", "tts_stop", "barge_in", "stop_tts", "gaze_target_xy", "emotion", "emotion_hint", "avatar_state_change", "state_change"];
+function connectSSE() {
+  if (typeof EventSource === "undefined") return;
+  const es = new EventSource("/v1/events/stream");
+  const link = $("badgeLink");
+  es.onopen = () => { link.textContent = "link: live"; link.className = "badge ok"; };
+  es.onerror = () => { link.textContent = "link: retrying"; link.className = "badge"; };
+  es.onmessage = ev => { try { const d = JSON.parse(ev.data); onEvt(d && (d.type || d.event || d.kind), d); } catch (e) { /* ignore */ } };
+  EVT_NAMES.forEach(n => es.addEventListener(n, ev => { try { onEvt(n, JSON.parse(ev.data)); } catch (e) { /* ignore */ } }));
+}
+
+/* ===== per-frame update ===== */
+function update(dt, now) {
+  V.t += dt;
+  V.br = Math.sin(V.t * 1.6);
+  /* emotion */
+  if (V.emoUntil && now > V.emoUntil) setEmotion("neutral");
+  V.starTimer = Math.max(0, V.starTimer - dt);
+  const ea = damp(4, dt);
+  for (const k in emoT) { if (k === "star") continue; emoC[k] += (emoT[k] - emoC[k]) * ea; }
+  emoC.star += ((V.starTimer > 0 ? 1 : 0) - emoC.star) * damp(8, dt);
+  /* blink */
+  V.nextBlink -= dt;
+  if (V.blinkT < 0 && V.nextBlink <= 0) {
+    V.blinkT = 0; V.winkSide = Math.random() < .1 ? (Math.random() < .5 ? -1 : 1) : 0;
+    V.nextBlink = 2.2 + Math.random() * 3.6;
+  }
+  let bl = 0;
+  if (V.blinkT >= 0) {
+    V.blinkT += dt / (V.winkSide ? .28 : .17);
+    if (V.blinkT >= 1) V.blinkT = -1; else bl = Math.sin(V.blinkT * Math.PI);
+  }
+  V.cL = V.winkSide <= 0 ? bl : 0; V.cR = V.winkSide >= 0 ? bl : 0;
+  /* gaze */
+  const gazing = now < V.gazeUntil;
+  let tx, ty;
+  if (gazing) { tx = V.gx; ty = V.gy; }
+  else {
+    V.sacc -= dt;
+    if (V.sacc <= 0) { V.igx = (Math.random() - .5) * .5; V.igy = (Math.random() - .5) * .3; V.sacc = 1.2 + Math.random() * 2.8; }
+    tx = V.igx; ty = V.igy;
+  }
+  const ga = damp(gazing ? 9 : 5, dt);
+  V.eyeX += (tx - V.eyeX) * ga; V.eyeY += (ty - V.eyeY) * ga;
+  /* head */
+  const hx = gazing ? V.gx : 0, hy = gazing ? V.gy : 0;
+  const tRot = emoC.tilt + hx * 2.4 + Math.sin(V.t * .45) * .7;
+  const prev = V.headRot, prevVel = V.headVel;
+  V.headRot += (tRot - V.headRot) * damp(7, dt);
+  V.headVel = (V.headRot - prev) / dt;
+  V.headAcc = lerp(V.headAcc, clamp((V.headVel - prevVel) / dt, -900, 900), .35);
+  V.hdx += (hx * 10 - V.hdx) * damp(5, dt);
+  V.hdy += (hy * 6 + V.br * 1.2 - V.hdy) * damp(5, dt);
+  stepHair(dt);
+  /* lip-sync (sampled on a 20 ms grid for a stable 50 Hz feel) */
+  const s = lipSample(Math.floor(now / 20) * 20);
+  if (s) { V.mouthT = s.open; V.vowelT = s.vow; } else { V.mouthT = 0; V.vowelT = "n"; }
+  V.mouth += (V.mouthT - V.mouth) * damp(V.mouthT > V.mouth ? 42 : 26, dt);
+  if (V.mouthT > .06 || V.mouth > .08) V.vowel = V.vowelT === "n" && V.mouth > .08 ? V.vowel : V.vowelT;
+  else V.vowel = "n";
+  V.sy += ((.56 + V.mouth * .48) - V.sy) * damp(30, dt);
+  V.sx += ((.98 + V.mouth * .03) - V.sx) * damp(30, dt);
+  /* subtitle lifecycle */
+  if (speaking()) subHideAt = 0;
+  else if (!subEl.hidden) {
+    if (subSpeech && !subHideAt) subHideAt = now + 3500;
+    if (subHideAt && now > subHideAt) hideSub();
+  }
+}
+function stepHair(dt) {
+  const n = Math.max(1, Math.ceil(dt * 60)), h = dt / n;
+  const set = A.power ? [HAIR[2]] : HAIR;
+  const wind = A.power ? 0 : Math.sin(V.t * .7) * .45 + Math.sin(V.t * 1.9 + 1.3) * .2;
+  for (let i = 0; i < n; i++) {
+    for (const s of set) {
+      const tgt = -V.headRot * s.g + wind * (s === HAIR[2] ? .5 : 1);
+      const a = s.k * (tgt - s.x) - s.c * s.v - s.i * INERTIA_GAIN * V.headAcc;
+      s.v += a * h; s.x = clamp(s.x + s.v * h, -16, 16);
+    }
+  }
+  if (A.power) { HAIR[0].x = HAIR[1].x = HAIR[2].x; }
+}
+function openAmt() {
+  const cap = clamp(emoC.cap * (emoC.cap < .6 ? .85 + .15 * Math.sin(V.t * .4) : 1), .1, 1);
+  return [clamp(1 - V.cL, 0, 1) * cap, clamp(1 - V.cR, 0, 1) * cap];
+}
+function starPath(c, x, y, r) {
+  c.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * .45 : r;
+    c[i ? "lineTo" : "moveTo"](x + Math.cos(a) * rr, y + Math.sin(a) * rr);
+  }
+  c.closePath();
+}
+function dropPath(c, x, y, s) {
+  c.beginPath(); c.moveTo(x, y - s);
+  c.bezierCurveTo(x + s * .9, y, x + s * .8, y + s * 1.2, x, y + s * 1.2);
+  c.bezierCurveTo(x - s * .8, y + s * 1.2, x - s * .9, y, x, y - s);
+  c.closePath();
+}
+
+/* ===== layered_25d renderer ===== */
+function drawLayered() {
+  const w = LY.w, h = LY.h, k = LY.k, pv = LY.pv, P = v => v * k;
+  const dl = img => { if (img) ctx.drawImage(img, 0, 0, w, h); };
+  const rot = (img, pt, deg) => {
+    if (!img) return;
+    ctx.save(); ctx.translate(P(pt[0]), P(pt[1])); ctx.rotate(deg * RAD); ctx.translate(-P(pt[0]), -P(pt[1]));
+    ctx.drawImage(img, 0, 0, w, h); ctx.restore();
+  };
+  const head = () => {
+    ctx.translate(P(V.hdx), P(V.hdy));
+    ctx.translate(P(pv.neck[0]), P(pv.neck[1])); ctx.rotate(V.headRot * RAD); ctx.translate(-P(pv.neck[0]), -P(pv.neck[1]));
+  };
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(LY.s, 0, 0, LY.s, 0, 0);
+  const outfit = A.cfg.outfit, bik = outfit === "bikini";
+  ctx.save();
+  /* breathing around the foot pivot */
+  ctx.translate(P(pv.foot[0]), P(pv.foot[1])); ctx.scale(1 - .0012 * V.br, 1 + .005 * V.br); ctx.translate(-P(pv.foot[0]), -P(pv.foot[1]));
+  /* back hair */
+  ctx.save(); head(); rot(im(LY.f.hairB), pv.back, HAIR[2].x); ctx.restore();
+  /* body + outfit + choker */
+  dl(im(bik ? LY.f.bodyBik : LY.f.bodyMin));
+  dl(im(outfitFile(outfit)));
+  dl(im(FX.choker));
+  /* head group */
+  ctx.save(); head();
+  dl(LY.face);
+  const mid = w * .5, open = openAmt(), cap = emoC.cap;
+  const sc = im(FX.sclera), ir = im(FX.iris);
+  const bs = cv.width / w;
+  ectx.setTransform(1, 0, 0, 1, 0, 0); ectx.clearRect(0, 0, eb.width, eb.height);
+  ectx.setTransform(bs, 0, 0, bs, 0, 0);
+  if (sc) {
+    ectx.drawImage(sc, 0, 0, w, h);
+    ectx.globalCompositeOperation = "source-atop";
+    const dx = P(V.eyeX * 14), dy = P(V.eyeY * 9);
+    if (ir) ectx.drawImage(ir, dx, dy, w, h);
+    if (emoC.star > .02) {
+      ectx.globalAlpha = clamp(emoC.star, 0, 1);
+      for (const c of [pv.il, pv.ir]) {
+        const x = P(c[0]) + dx, y = P(c[1]) + dy;
+        starPath(ectx, x, y, P(46)); ectx.fillStyle = "#ffd34d"; ectx.fill();
+        ectx.beginPath(); ectx.arc(x - P(12), y - P(14), P(8), 0, 7); ectx.fillStyle = "#fff"; ectx.fill();
+      }
+      ectx.globalAlpha = 1;
+    }
+    ectx.globalCompositeOperation = "source-over";
+  }
+  const eyeY = P(400), asym = emoC.asym;
+  for (let sd = 0; sd < 2; sd++) {   /* sd 0 = left half, 1 = right half (independent blink / wink) */
+    const o = open[sd];
+    ctx.save(); ctx.beginPath(); ctx.rect(sd ? mid : 0, 0, mid, h); ctx.clip();
+    if (sc && o > .18) {
+      ctx.save(); ctx.translate(0, eyeY); ctx.scale(1, Math.max(.12, o)); ctx.translate(0, -eyeY);
+      ctx.drawImage(eb, 0, 0, eb.width, eb.height, 0, 0, w, h); ctx.restore();
+    }
+    dl(im(o > .35 ? FX.lashO : FX.lashC));
+    const br = im(FX.brows);
+    if (br) {
+      ctx.save(); ctx.translate(0, -P(emoC.brow * 10 + (sd ? asym * 9 : 0) + (cap < .6 ? 6 : 0))); ctx.drawImage(br, 0, 0, w, h); ctx.restore();
+    }
+    ctx.restore();
+  }
+  /* mouth: smile when closed, otherwise vowel shape scaled around the mouth anchor */
+  const m = V.mouth, vmap = { a: FX.mA, i: FX.mI, u: FX.mU, e: FX.mE, o: FX.mO };
+  let key = FX.mSmile;
+  if (m > .06) key = vmap[V.vowel] || FX.mA;
+  let mimg = im(key) || im(FX.mSmile);
+  if (mimg) {
+    ctx.save();
+    if (key !== FX.mSmile) {
+      const mx = P(pv.mouth[0]), my = P(pv.mouth[1]);
+      ctx.translate(mx, my); ctx.scale(V.sx, V.sy); ctx.translate(-mx, -my);
+    }
+    ctx.drawImage(mimg, 0, 0, w, h); ctx.restore();
+  }
+  /* procedural emotion FX */
+  if (emoC.blush > .02) {
+    for (const c of [[748, 462], [914, 462]]) {
+      ctx.save(); ctx.translate(P(c[0]), P(c[1])); ctx.scale(1, .55);
+      const g = ctx.createRadialGradient(0, 0, 0, 0, 0, P(62));
+      g.addColorStop(0, "rgba(255,105,125," + (.55 * clamp(emoC.blush, 0, 1)).toFixed(3) + ")"); g.addColorStop(1, "rgba(255,105,125,0)");
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, P(62), 0, 7); ctx.fill(); ctx.restore();
+    }
+  }
+  if (emoC.sweat > .05) {
+    ctx.save(); ctx.globalAlpha = clamp(emoC.sweat, 0, 1); ctx.translate(0, P(Math.sin(V.t * 2) * 3));
+    dropPath(ctx, P(992), P(335), P(24)); ctx.fillStyle = "rgba(140,205,255,.85)"; ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = P(3); ctx.stroke(); ctx.restore();
+  }
+  /* side hair + headdress */
+  rot(im(LY.f.hairL), pv.sl, HAIR[0].x);
+  rot(im(LY.f.hairR), pv.sr, HAIR[1].x);
+  if (A.cfg.headdress) dl(im(FX.head));
+  ctx.restore();   /* head group */
+  ctx.restore();   /* breathing */
+}
+
+/* ===== procedural_2d renderer ===== */
+const PAL = {
+  maid:       { main: "#232938", acc: "#ffffff", trim: "#c8506f", iris: ["#4fa3d9", "#1b4f86"] },
+  hoodie:     { main: "#8c95a8", acc: "#eef2fa", trim: "#f0883e", iris: ["#6bbf8e", "#2a7a58"] },
+  yukata:     { main: "#3a4d98", acc: "#f6d3e0", trim: "#e7a1b8", iris: ["#b07ad9", "#5b3a8f"] },
+  navy_dress: { main: "#1c2b55", acc: "#ffffff", trim: "#c63c4d", iris: ["#4fa3d9", "#1b4f86"] },
+  fantasy:    { main: "#5b3a8f", acc: "#e8c45c", trim: "#7fd6e8", iris: ["#e8b04f", "#9a5b1c"] },
+  bikini:     { main: "#2aa6b8", acc: "#ffffff", trim: "#f5d76e", iris: ["#4fd1c5", "#1d7d78"] }
+};
+const SKIN = "#ffe2d2", SKIN2 = "#f7c4b0", HAIR_A = "#7a85cc", HAIR_B = "#434b8c", INK = "#2b2236";
+function hairGrad(y0, y1) {
+  const g = ctx.createLinearGradient(0, y0, 0, y1);
+  g.addColorStop(0, HAIR_A); g.addColorStop(1, HAIR_B);
+  return g;
+}
+function pHead() {
+  ctx.translate(V.hdx * .6, V.hdy * .6);
+  ctx.translate(416, 720); ctx.rotate(V.headRot * RAD); ctx.translate(-416, -720);
+}
+function pBackHair() {
+  ctx.save(); ctx.translate(416, 300); ctx.rotate(HAIR[2].x * RAD * .6); ctx.translate(-416, -300);
+  ctx.fillStyle = hairGrad(220, 1010);
+  ctx.beginPath(); ctx.moveTo(416, 215);
+  ctx.bezierCurveTo(200, 215, 150, 430, 170, 620); ctx.bezierCurveTo(185, 800, 150, 900, 190, 1010);
+  ctx.bezierCurveTo(250, 1040, 330, 1000, 380, 940); ctx.lineTo(452, 940);
+  ctx.bezierCurveTo(500, 1000, 580, 1040, 642, 1010); ctx.bezierCurveTo(682, 900, 647, 800, 662, 620);
+  ctx.bezierCurveTo(682, 430, 632, 215, 416, 215); ctx.fill(); ctx.restore();
+}
+function pBody(o) {
+  const c = ctx, id = A.cfg.outfit, bik = id === "bikini";
+  c.fillStyle = SKIN2; c.fillRect(380, 640, 72, 170);
+  c.beginPath(); c.moveTo(110, PH); c.bezierCurveTo(120, 1010, 170, 880, 300, 805); c.lineTo(372, 775); c.lineTo(460, 775);
+  c.lineTo(532, 805); c.bezierCurveTo(662, 880, 712, 1010, 722, PH); c.closePath();
+  if (bik) { const g = c.createLinearGradient(0, 780, 0, PH); g.addColorStop(0, SKIN); g.addColorStop(1, SKIN2); c.fillStyle = g; }
+  else c.fillStyle = o.main;
+  c.fill();
+  c.save(); c.clip();
+  c.lineJoin = "round"; c.lineCap = "round";
+  if (id === "maid") {
+    c.fillStyle = o.acc; c.beginPath(); c.moveTo(338, PH); c.lineTo(350, 940); c.quadraticCurveTo(416, 905, 482, 940); c.lineTo(494, PH); c.fill();
+    c.fillStyle = o.acc; c.fillRect(110, 786, 612, 14);
+  } else if (id === "hoodie") {
+    c.strokeStyle = "#a9b2c4"; c.lineWidth = 34; c.beginPath(); c.ellipse(416, 800, 118, 58, 0, .08 * Math.PI, .92 * Math.PI); c.stroke();
+    c.strokeStyle = o.acc; c.lineWidth = 5; c.beginPath(); c.moveTo(390, 850); c.lineTo(386, 1010); c.moveTo(442, 850); c.lineTo(446, 1010); c.stroke();
+    c.fillStyle = o.trim; c.beginPath(); c.arc(386, 1014, 7, 0, 7); c.arc(446, 1014, 7, 0, 7); c.fill();
+  } else if (id === "yukata") {
+    c.strokeStyle = o.acc; c.lineWidth = 16; c.beginPath(); c.moveTo(330, 790); c.lineTo(440, PH); c.moveTo(502, 790); c.lineTo(392, PH); c.stroke();
+    c.fillStyle = o.trim; c.fillRect(110, 1110, 612, 90);
+    c.fillStyle = o.acc; for (let i = 0; i < 9; i++) { c.beginPath(); c.arc(150 + i * 70, 930 + (i % 2) * 40, 8, 0, 7); c.fill(); }
+  } else if (id === "navy_dress") {
+    c.fillStyle = o.acc; c.beginPath(); c.moveTo(300, 805); c.lineTo(416, 960); c.lineTo(532, 805); c.lineTo(560, 880); c.lineTo(416, 1010); c.lineTo(272, 880); c.fill();
+    c.strokeStyle = o.trim; c.lineWidth = 5; c.beginPath(); c.moveTo(290, 852); c.lineTo(416, 985); c.lineTo(542, 852); c.stroke();
+    c.fillStyle = o.trim; c.beginPath(); c.moveTo(416, 960); c.lineTo(372, 1040); c.lineTo(460, 1040); c.fill();
+  } else if (id === "fantasy") {
+    c.strokeStyle = o.acc; c.lineWidth = 12; c.beginPath(); c.moveTo(300, 805); c.quadraticCurveTo(416, 960, 532, 805); c.stroke();
+    c.lineWidth = 5; c.beginPath(); c.moveTo(180, 1000); c.quadraticCurveTo(416, 1130, 652, 1000); c.stroke();
+    c.fillStyle = o.trim; c.beginPath(); c.moveTo(416, 880); c.lineTo(440, 915); c.lineTo(416, 950); c.lineTo(392, 915); c.fill();
+  } else if (bik) {
+    c.strokeStyle = o.main; c.lineWidth = 6; c.beginPath(); c.moveTo(380, 830); c.lineTo(340, 985); c.moveTo(452, 830); c.lineTo(492, 985); c.stroke();
+    c.fillStyle = o.main;
+    for (const sd of [-1, 1]) { const x = 416 + sd * 76; c.beginPath(); c.moveTo(x - sd * 60, 1000); c.quadraticCurveTo(x + sd * 6, 925, x + sd * 62, 1000); c.quadraticCurveTo(x, 1060, x - sd * 60, 1000); c.fill(); }
+    c.fillStyle = o.trim; c.beginPath(); c.arc(416, 1010, 9, 0, 7); c.fill();
+  }
+  c.restore();
+  if (!bik) {
+    c.fillStyle = SKIN; c.beginPath(); c.moveTo(372, 775); c.lineTo(460, 775); c.lineTo(416, id === "navy_dress" ? 880 : 840); c.closePath(); c.fill();
+    if (id === "maid") {
+      c.fillStyle = o.trim; c.beginPath(); c.moveTo(416, 850); c.lineTo(366, 826); c.lineTo(366, 876); c.closePath();
+      c.moveTo(416, 850); c.lineTo(466, 826); c.lineTo(466, 876); c.closePath(); c.fill();
+      c.beginPath(); c.arc(416, 850, 11, 0, 7); c.fill();
+    }
+  }
+}
+function pEye(ex, ey, open, sd, o) {
+  const c = ctx, rx = 44, ry = 52;
+  c.save(); c.translate(ex, ey);
+  c.lineCap = "round"; c.strokeStyle = INK;
+  if (open > .1) {
+    c.save(); c.scale(1, open);
+    c.beginPath(); c.ellipse(0, 0, rx, ry, 0, 0, 7); c.fillStyle = "#fff"; c.fill(); c.clip();
+    const ix = V.eyeX * 13, iy = V.eyeY * 9 + 4;
+    const g = c.createRadialGradient(ix, iy - 14, 4, ix, iy, 36);
+    g.addColorStop(0, o.iris[0]); g.addColorStop(1, o.iris[1]);
+    c.beginPath(); c.arc(ix, iy, 35, 0, 7); c.fillStyle = g; c.fill();
+    c.beginPath(); c.arc(ix, iy, 15, 0, 7); c.fillStyle = "#12121e"; c.fill();
+    if (emoC.star > .5) { starPath(c, ix, iy, 34); c.fillStyle = "#ffd34d"; c.fill(); }
+    c.beginPath(); c.arc(ix - 11, iy - 15, 9, 0, 7); c.arc(ix + 12, iy + 12, 4.5, 0, 7); c.fillStyle = "#fff"; c.fill();
+    c.restore();
+    c.lineWidth = 7; c.beginPath(); c.ellipse(0, 0, rx + 2, ry * open, 0, Math.PI * 1.04, Math.PI * 1.96); c.stroke();
+    c.lineWidth = 5; c.beginPath(); c.moveTo(sd * (rx + 1), -ry * open * .3); c.lineTo(sd * (rx + 13), -ry * open * .3 - 8); c.stroke();
+  } else {
+    c.lineWidth = 7; c.beginPath(); c.moveTo(-rx, 0); c.quadraticCurveTo(0, 15, rx, 0); c.stroke();
+  }
+  c.restore();
+}
+function pMouth(cx, cy) {
+  const c = ctx, m = V.mouth;
+  c.save(); c.translate(cx, cy); c.lineCap = "round";
+  if (m <= .06) {
+    c.strokeStyle = "#b0455a"; c.lineWidth = 5; c.beginPath(); c.moveTo(-30, 0); c.quadraticCurveTo(0, 20, 30, 0); c.stroke();
+  } else {
+    let rx, ry;
+    switch (V.vowel) {
+      case "i": rx = 28; ry = 4 + 10 * m; break;
+      case "u": rx = 9 + 5 * m; ry = 6 + 18 * m; break;
+      case "e": rx = 22; ry = 5 + 16 * m; break;
+      case "o": rx = 14 + 7 * m; ry = 8 + 24 * m; break;
+      default: rx = 22; ry = 6 + 30 * m;
+    }
+    c.translate(0, ry * .35);
+    c.beginPath(); c.ellipse(0, 0, rx, ry, 0, 0, 7); c.fillStyle = "#7a1f33"; c.fill();
+    c.save(); c.clip(); c.fillStyle = "#ff8fa3"; c.beginPath(); c.ellipse(0, ry * .75, rx * .7, ry * .5, 0, 0, 7); c.fill(); c.restore();
+    c.strokeStyle = "#b0455a"; c.lineWidth = 3; c.beginPath(); c.ellipse(0, 0, rx, ry, 0, 0, 7); c.stroke();
+  }
+  c.restore();
+}
+function pLock(sd, pivotX, ang) {
+  const c = ctx;
+  c.save();
+  if (sd > 0) { c.translate(832, 0); c.scale(-1, 1); }
+  c.translate(pivotX, 340); c.rotate(ang * RAD * (sd > 0 ? -1 : 1)); c.translate(-pivotX, -340);
+  c.fillStyle = hairGrad(330, 800);
+  c.beginPath(); c.moveTo(250, 350); c.bezierCurveTo(215, 480, 225, 640, 245, 790);
+  c.bezierCurveTo(285, 770, 305, 650, 298, 540); c.bezierCurveTo(294, 460, 282, 400, 290, 350); c.closePath(); c.fill();
+  c.restore();
+}
+function pHeadDraw(o) {
+  const c = ctx, e = emoC, open = openAmt();
+  /* face */
+  const sg = c.createLinearGradient(0, 270, 0, 680); sg.addColorStop(0, SKIN); sg.addColorStop(1, SKIN2);
+  c.fillStyle = sg; c.beginPath(); c.moveTo(250, 440);
+  c.bezierCurveTo(250, 330, 320, 270, 416, 270); c.bezierCurveTo(512, 270, 582, 330, 582, 440);
+  c.bezierCurveTo(582, 560, 500, 665, 416, 675); c.bezierCurveTo(332, 665, 250, 560, 250, 440); c.fill();
+  /* blush */
+  if (e.blush > .02) {
+    for (const x of [330, 502]) {
+      c.save(); c.translate(x, 566); c.scale(1, .55);
+      const g = c.createRadialGradient(0, 0, 0, 0, 0, 50);
+      g.addColorStop(0, "rgba(255,105,125," + (.6 * clamp(e.blush, 0, 1)).toFixed(3) + ")"); g.addColorStop(1, "rgba(255,105,125,0)");
+      c.fillStyle = g; c.beginPath(); c.arc(0, 0, 50, 0, 7); c.fill(); c.restore();
+    }
+  }
+  /* eyes + brows */
+  pEye(344, 478, open[0], -1, o); pEye(488, 478, open[1], 1, o);
+  c.strokeStyle = HAIR_B; c.lineWidth = 6; c.lineCap = "round";
+  [344, 488].forEach((ex, i) => {
+    const by = 404 - e.brow * 14 - (i ? e.asym * 10 : 0);
+    c.beginPath(); c.moveTo(ex - 34, by + 6 + (e.brow < 0 ? e.brow * 8 * (i ? 1 : -1) : 0)); c.quadraticCurveTo(ex, by - 8, ex + 34, by + 6 + (e.brow < 0 ? e.brow * 8 * (i ? -1 : 1) : 0)); c.stroke();
+  });
+  /* nose + mouth */
+  c.strokeStyle = "#e0a090"; c.lineWidth = 3; c.beginPath(); c.moveTo(414, 556); c.lineTo(410, 564); c.lineTo(418, 565); c.stroke();
+  pMouth(416, 608);
+  /* bangs, side locks, headdress */
+  c.fillStyle = hairGrad(220, 460);
+  c.beginPath(); c.moveTo(236, 480); c.bezierCurveTo(222, 300, 330, 215, 416, 215); c.bezierCurveTo(502, 215, 610, 300, 596, 480);
+  c.lineTo(566, 380); c.lineTo(540, 440); c.lineTo(500, 340); c.lineTo(466, 420); c.lineTo(420, 320); c.lineTo(372, 420); c.lineTo(332, 340); c.lineTo(296, 440); c.lineTo(268, 390); c.closePath(); c.fill();
+  pLock(-1, 270, HAIR[0].x); pLock(1, 270, HAIR[1].x);
+  if (A.cfg.headdress) {
+    c.save(); c.translate(318, 270); c.rotate(-.3); c.fillStyle = o.trim;
+    c.beginPath(); c.moveTo(0, 0); c.lineTo(-50, -28); c.lineTo(-50, 28); c.closePath(); c.moveTo(0, 0); c.lineTo(50, -28); c.lineTo(50, 28); c.closePath(); c.fill();
+    c.fillStyle = o.acc; c.beginPath(); c.arc(0, 0, 11, 0, 7); c.fill(); c.restore();
+  }
+  if (e.sweat > .05) {
+    c.save(); c.globalAlpha = clamp(e.sweat, 0, 1); c.translate(0, Math.sin(V.t * 2) * 3);
+    dropPath(c, 572, 400, 18); c.fillStyle = "rgba(140,205,255,.85)"; c.fill(); c.strokeStyle = "rgba(255,255,255,.85)"; c.lineWidth = 2; c.stroke(); c.restore();
+  }
+}
+function drawProc() {
+  const o = PAL[A.cfg.outfit] || PAL.maid;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.save();
+  ctx.translate(416, PH); ctx.scale(1 - .001 * V.br, 1 + .004 * V.br); ctx.translate(-416, -PH);
+  ctx.save(); pHead(); pBackHair(); ctx.restore();
+  pBody(o);
+  ctx.save(); pHead(); pHeadDraw(o); ctx.restore();
+  ctx.restore();
+}
+
+/* ===== main loop ===== */
+let lastT = performance.now(), lastDraw = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  const gap = A.power && !speaking() ? 1000 / 12 : 0;
+  if (now - lastDraw < gap - 1) return;
+  const dt = clamp((now - lastT) / 1000, .001, .1);
+  lastT = now; lastDraw = now;
+  update(dt, now);
+  if (A.mode === "layered_25d" && LY.ok && LY.face) drawLayered(); else drawProc();
+}
+
+/* ===== controls ===== */
+const inp = $("chatInput");
+$("chatBar").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const t = inp.value.trim();
+  if (!t) return;
+  inp.value = "";
+  $("btnSend").disabled = true;
+  const r = await api("/v1/chat", { message: t, text: t, stream_tts: true, play_audio: false, demo_lip_sync: true });
+  $("btnSend").disabled = false;
+  const rep = r && (r.reply || r.response || r.text);
+  if (typeof rep === "string" && rep && !speaking() && subEl.hidden) showSub(rep, false);
+});
+$("btnScreen").addEventListener("click", async () => {
+  const t = inp.value.trim();
+  $("btnScreen").disabled = true;
+  const r = await api("/v1/sensory/screen_ask", { question: t, text: t, stream_tts: true, play_audio: false });
+  $("btnScreen").disabled = false;
+  if (t) inp.value = "";
+  const rep = r && (r.reply || r.answer || r.text);
+  if (typeof rep === "string" && rep && !speaking() && subEl.hidden) showSub(rep, false);
+});
+$("btnDemo").addEventListener("click", async () => {
+  $("btnDemo").disabled = true;
+  await api("/v1/avatar/demo_utterance", { play_audio: false });
+  $("btnDemo").disabled = false;
+});
+$("btnStop").addEventListener("click", () => { lipClear(); api("/v1/sensory/stop_tts", {}); });
+document.addEventListener("keydown", ev => {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (ev.key !== "h" && ev.key !== "H") return;
+  const el = ev.target;
+  if (el && el.matches && el.matches("input[type=text],textarea,select,[contenteditable]")) return;
+  document.body.classList.toggle("clean");
+});
+
+/* ===== boot ===== */
+(async function init() {
+  fillOutfits(); syncUi();
+  requestAnimationFrame(loop);
+  try {
+    const r = await fetch("/v1/avatar/state", { cache: "no-store" });
+    if (r.ok) applyState(await r.json()); else toast("avatar state unavailable (" + r.status + ")");
+  } catch (e) { toast("avatar state unavailable"); }
+  await applyMode();
+  connectSSE();
+})();
+</script>
+</body>
+</html>

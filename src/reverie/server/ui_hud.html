@@ -1,0 +1,1080 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Reverie — Ambient Companion HUD v0.3.1</title>
+<style>
+:root {
+  --bg: #0b0f1a;
+  --panel: rgba(20, 27, 45, 0.88);
+  --panel-alt: rgba(29, 39, 64, 0.72);
+  --border: rgba(130, 160, 255, 0.22);
+  --text: #e8eefc;
+  --muted: #93a4c9;
+  --accent: #7aa2ff;
+  --accent2: #5eead4;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --ok: #34d399;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: radial-gradient(circle at top left, #16213e 0%, var(--bg) 62%);
+  color: var(--text);
+  font-family: "Segoe UI", "Yu Gothic UI", system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  min-height: 100vh;
+  padding: 12px;
+}
+.shell {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  backdrop-filter: blur(10px);
+}
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 8px var(--warn);
+}
+.dot.online { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.pill-group {
+  display: inline-flex;
+  background: rgba(10, 14, 26, 0.7);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px;
+  gap: 2px;
+}
+.pill {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 11px;
+  transition: all 0.15s ease;
+}
+.pill.active {
+  background: var(--accent);
+  color: #081022;
+  font-weight: 600;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  color: var(--accent2);
+}
+.badge.unlock {
+  background: rgba(251, 191, 36, 0.16);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.hidden { display: none !important; }
+.sensory-strip {
+  display: grid;
+  grid-template-columns: 110px 1fr 150px;
+  align-items: center;
+  gap: 10px;
+}
+.gaze-box {
+  position: relative;
+  width: 104px;
+  height: 58px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(8, 12, 24, 0.75);
+  overflow: hidden;
+}
+.gaze-dot {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent2);
+  box-shadow: 0 0 10px var(--accent2);
+  transform: translate(-50%, -50%);
+  left: 50%;
+  top: 50%;
+  transition: left 0.08s linear, top 0.08s linear;
+}
+.gaze-label {
+  position: absolute;
+  bottom: 2px;
+  left: 4px;
+  font-size: 9px;
+  color: var(--muted);
+}
+.lipsync-bars {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 3px;
+  height: 44px;
+  padding: 4px 8px;
+  background: rgba(8, 12, 24, 0.65);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.lipsync-bar {
+  width: 6px;
+  min-height: 4px;
+  height: 4px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, var(--accent2), var(--accent));
+  transition: height 0.03s linear;
+}
+.quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.btn {
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 11px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.btn:hover { background: rgba(122, 162, 255, 0.22); border-color: var(--accent); }
+.btn.primary { background: var(--accent); color: #081022; font-weight: 600; border-color: transparent; }
+.btn.danger { border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
+.btn.sm { padding: 3px 8px; font-size: 11px; }
+.proposals { display: flex; flex-direction: column; gap: 6px; }
+.proposal-item {
+  background: rgba(94, 234, 212, 0.08);
+  border: 1px solid rgba(94, 234, 212, 0.35);
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.chat-log {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 4px;
+}
+.msg {
+  padding: 7px 10px;
+  border-radius: 9px;
+  max-width: 90%;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.msg.user { align-self: flex-end; background: rgba(122, 162, 255, 0.22); border: 1px solid rgba(122, 162, 255, 0.35); }
+.msg.assistant { align-self: flex-start; background: var(--panel-alt); border: 1px solid var(--border); }
+.chat-form { display: flex; gap: 6px; margin-top: 8px; }
+.chat-input {
+  flex: 1;
+  background: rgba(8, 12, 24, 0.8);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  outline: none;
+}
+.chat-input:focus { border-color: var(--accent); }
+details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent);
+  user-select: none;
+}
+.drawer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  margin: 5px 0;
+}
+.bar-fill {
+  height: 100%;
+  width: 10%;
+  background: var(--ok);
+  transition: width 0.25s ease;
+}
+.list-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 130px;
+  overflow-y: auto;
+  margin-top: 6px;
+}
+.list-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(8, 12, 24, 0.55);
+}
+.checks { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11px; color: var(--muted); }
+.meta-line { font-size: 11px; color: var(--muted); }
+.badge.sched { font-size: 10px; white-space: nowrap; color: var(--accent); }
+.badge.ver { color: var(--muted); font-size: 10px; }
+.mini-list { display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; }
+.job-row, .act-row {
+  background: rgba(8, 12, 24, 0.55);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 6px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.row-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.job-row .bar-track { margin: 0; height: 6px; }
+.job-row.done { border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); }
+.job-row.failed { border-color: rgba(248, 113, 113, 0.5); }
+.st-tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent2); white-space: nowrap; }
+.st-tag.proposed { color: var(--warn); border-color: var(--warn); }
+.st-tag.executed { color: var(--ok); border-color: var(--ok); }
+.st-tag.rolled_back { color: var(--muted); }
+.opt-row { margin-top: 6px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="card header">
+    <div class="brand">
+      <span id="connDot" class="dot"></span>
+      <span>Reverie</span>
+      <span class="badge ver">v0.3.1</span>
+      <span id="focusBadge" class="badge">MICRO_PAUSE</span>
+      <span id="projectBadge" class="badge">project: -</span>
+      <a href="/avatar" target="_blank" rel="noopener" class="btn sm" style="text-decoration:none;">🎭 Avatar Stage</a>
+      <span id="logErrBadge" class="badge unlock hidden" title="Watched build/test log errors">⚠ Log Error: 0</span>
+      <span id="unlockBadge" class="badge unlock hidden">
+        <span id="unlockText">UNLOCK</span>
+        <button id="relockBtn" class="btn sm" type="button">再ロック</button>
+      </span>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+      <div class="pill-group" role="group" aria-label="Presence Mode">
+        <button class="pill" data-presence="strict_silence" type="button">Silent</button>
+        <button class="pill" data-presence="companion_chat" type="button">Chat &amp; Game</button>
+        <button class="pill active" data-presence="adaptive_learned" type="button">Adaptive</button>
+      </div>
+      <div class="pill-group" role="group" aria-label="Observation Mode">
+        <button class="pill active" data-obs="metadata_only" type="button">Meta</button>
+        <button class="pill" data-obs="ambient_screen_learn" type="button">Screen Learn</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card sensory-strip">
+    <div class="gaze-box" title="Avatar Gaze Target">
+      <div id="gazeDot" class="gaze-dot"></div>
+      <span id="gazeCoord" class="gaze-label">gaze: 0,0</span>
+    </div>
+    <div>
+      <div class="lipsync-bars" id="lipsyncBars"></div>
+      <div id="captionLine" class="meta-line" style="margin-top:4px;">待機中 — 50 Hz リップシンク＆視線バス接続待ち</div>
+      <div id="uttProgress" class="meta-line"></div>
+    </div>
+    <div style="text-align:right;display:flex;flex-direction:column;gap:4px;align-items:flex-end;">
+      <span id="emotionBadge" class="badge">emotion: gentle</span>
+      <span id="visemeBadge" class="badge">viseme: sil</span>
+      <span id="engramBadge" class="meta-line">:18080 checking...</span>
+      <span id="schedulerBadge" class="badge sched" title="NPU Scheduler: P0/P1/P2 queue and preempt_count">NPU P0:- P1:- P2:- ⚡-</span>
+    </div>
+  </div>
+
+  <div class="card quick-bar">
+    <button id="btnScreenAsk" class="btn primary" type="button">👁 画面を聞く</button>
+    <button id="btnVoiceToggle" class="btn" type="button">🎙 音声通訳 / 雑談</button>
+    <button id="btnBargeIn" class="btn danger" type="button">🔇 Barge-In</button>
+    <span id="quickStatus" class="meta-line" style="margin-left:auto;align-self:center;"></span>
+  </div>
+
+  <div id="proposalCard" class="card hidden">
+    <div class="meta-line" style="margin-bottom:6px;">さりげない声かけ・提案</div>
+    <div id="proposalList" class="proposals"></div>
+  </div>
+
+  <div id="jobsCard" class="card hidden">
+    <div class="meta-line" style="margin-bottom:6px;">Dual-Brain バックグラウンドジョブ</div>
+    <div id="jobsList" class="mini-list"></div>
+  </div>
+
+  <div id="actionsCard" class="card hidden">
+    <div class="meta-line" style="margin-bottom:6px;">Approved Actions ＆ ロールバック履歴</div>
+    <div id="actionsList" class="mini-list"></div>
+  </div>
+
+  <div class="card">
+    <div id="chatLog" class="chat-log"></div>
+    <form id="chatForm" class="chat-form">
+      <input id="chatInput" class="chat-input" type="text" placeholder="話しかける・画面質問・用語登録（例: Starlight Beacon は「星明りの灯台」と訳して）" autocomplete="off">
+      <button class="btn primary" type="submit">送信</button>
+    </form>
+    <div class="checks opt-row">
+      <label><input type="checkbox" id="streamTts"> 音声ストリーミング (stream_tts)</label>
+      <label><input type="checkbox" id="playAudio"> 本体で再生 (play_audio)</label>
+    </div>
+  </div>
+
+  <div class="card">
+    <details id="drawer">
+      <summary>Memory, Glossary &amp; Policy パネル</summary>
+      <div class="drawer-grid">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>Storage &amp; Vault</strong>
+            <button id="btnSleep" class="btn sm primary" type="button">睡眠整理</button>
+          </div>
+          <div class="bar-track"><div id="vaultBar" class="bar-fill"></div></div>
+          <div id="storageMeta" class="meta-line">Disk: -- GB free / Vault: -- MB</div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap;">
+            <button id="btnPlanCleanup" class="btn sm" type="button">整理プラン見積もり</button>
+            <span id="cleanupMeta" class="meta-line"></span>
+          </div>
+          <div class="meta-line" style="margin-top:8px;"><strong>managed_mods/</strong></div>
+          <div id="managedList" class="list-box"></div>
+          <div class="meta-line" style="margin-top:8px;"><strong>.trash/ (復元可能)</strong></div>
+          <div id="trashList" class="list-box"></div>
+        </div>
+        <div>
+          <strong>事前検査 ＆ プライバシー境界</strong>
+          <div style="margin-top:6px;">
+            <label class="meta-line">Precheck Mode:
+              <select id="precheckSelect" class="btn sm" style="margin-left:4px;">
+                <option value="cached_fast">cached_fast (&lt;0.05ms)</option>
+                <option value="strict_live">strict_live (&lt;0.2ms)</option>
+                <option value="off">off (0.00ms)</option>
+              </select>
+            </label>
+          </div>
+          <div class="checks" id="privacyChecks">
+            <label><input type="checkbox" data-cat="password_managers" checked> Password Mgr</label>
+            <label><input type="checkbox" data-cat="private_browsing" checked> Private Tab</label>
+            <label><input type="checkbox" data-cat="auth_payment" checked> Auth/Pay</label>
+            <label><input type="checkbox" data-cat="secret_files" checked> .env/Keys</label>
+          </div>
+          <div class="meta-line" style="margin-top:10px;"><strong>Glossary 登録数: <span id="glossaryCount">0</span></strong></div>
+          <div id="glossaryList" class="list-box"></div>
+        </div>
+      </div>
+    </details>
+  </div>
+</div>
+
+<script>
+(() => {
+  const BARS = 18;
+  const barWrap = document.getElementById("lipsyncBars");
+  const barEls = [];
+  for (let i = 0; i < BARS; i++) {
+    const el = document.createElement("div");
+    el.className = "lipsync-bar";
+    barWrap.appendChild(el);
+    barEls.push(el);
+  }
+
+  let lipTimer = null;
+  let lipQueue = [];
+  let activeUtteranceId = null;
+  let lipBusy = false;
+  let lipEpoch = 0;
+  let ordBuf = {};
+  let capBuf = {};
+  let jobs = {};
+  let actionsData = [];
+  let schedSnap = null;
+  let captureActive = false;
+  let activeUnlocks = [];
+
+  function setStatusText(msg) {
+    document.getElementById("quickStatus").textContent = msg || "";
+  }
+
+  function appendMsg(role, text) {
+    const log = document.getElementById("chatLog");
+    const div = document.createElement("div");
+    div.className = "msg " + (role === "user" ? "user" : "assistant");
+    div.textContent = text;
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function renderBars(level) {
+    const clamped = Math.max(0, Math.min(1, Number(level) || 0));
+    for (let i = 0; i < BARS; i++) {
+      const dist = Math.abs(i - (BARS - 1) / 2) / (BARS / 2);
+      const shape = Math.max(0.18, 1 - dist * 0.72);
+      const jitter = 0.85 + 0.3 * Math.sin(Date.now() * 0.03 + i * 0.9);
+      const px = Math.max(4, Math.round(4 + clamped * shape * jitter * 34));
+      barEls[i].style.height = px + "px";
+    }
+  }
+
+  function runEnvelope(audioMeta, onDone) {
+    if (!audioMeta || !Array.isArray(audioMeta.rms_envelope_50hz) || !audioMeta.rms_envelope_50hz.length) {
+      if (onDone) setTimeout(onDone, 0);
+      return;
+    }
+    if (lipTimer) { clearInterval(lipTimer); lipTimer = null; }
+    const env = audioMeta.rms_envelope_50hz;
+    const rawVisemes = audioMeta.viseme_peaks;
+    const visemeList = Array.isArray(rawVisemes) ? rawVisemes : null;
+    let dominantDictViseme = "A";
+    if (!visemeList && rawVisemes && typeof rawVisemes === "object") {
+      let best = -1;
+      Object.keys(rawVisemes).forEach((k) => {
+        const val = Number(rawVisemes[k]) || 0;
+        if (val > best) { best = val; dominantDictViseme = k; }
+      });
+    }
+    let idx = 0;
+    lipTimer = setInterval(() => {
+      if (idx >= env.length) {
+        clearInterval(lipTimer);
+        lipTimer = null;
+        if (onDone) onDone();
+        if (!lipTimer) {
+          renderBars(0);
+          document.getElementById("visemeBadge").textContent = "viseme: sil";
+        }
+        return;
+      }
+      const amp = Number(env[idx]) || 0;
+      renderBars(amp);
+      const tMs = idx * 20;
+      let v = "sil";
+      if (visemeList) {
+        for (let k = visemeList.length - 1; k >= 0; k--) {
+          if ((visemeList[k].t_ms || 0) <= tMs) { v = visemeList[k].viseme || "sil"; break; }
+        }
+      } else if (amp > 0.08) {
+        v = dominantDictViseme;
+      }
+      document.getElementById("visemeBadge").textContent = "viseme: " + v;
+      idx++;
+    }, 20);
+  }
+
+  function flushLip() {
+    lipEpoch++;
+    lipQueue = [];
+    ordBuf = {};
+    capBuf = {};
+    lipBusy = false;
+    activeUtteranceId = null;
+    if (lipTimer) { clearInterval(lipTimer); lipTimer = null; }
+    renderBars(0);
+    document.getElementById("visemeBadge").textContent = "viseme: sil";
+    document.getElementById("uttProgress").textContent = "";
+  }
+
+  function playLipSync50Hz(audioMeta) {
+    lipEpoch++;
+    lipQueue = [];
+    lipBusy = false;
+    runEnvelope(audioMeta);
+  }
+
+  function pumpLip() {
+    if (lipBusy) return;
+    const it = lipQueue.shift();
+    if (!it) return;
+    lipBusy = true;
+    const ep = lipEpoch;
+    document.getElementById("uttProgress").textContent =
+      "発話 " + it.uid.slice(-6) + " · chunk " + (it.idx + 1) + (it.total ? "/" + it.total : "") +
+      (it.final ? " · 最終" : "") + " · 待機キュー " + lipQueue.length;
+    runEnvelope(it.meta, () => {
+      if (ep !== lipEpoch) return;
+      lipBusy = false;
+      if (it.final && !lipQueue.length) {
+        if (activeUtteranceId === it.uid) activeUtteranceId = null;
+        document.getElementById("uttProgress").textContent = "発話 " + it.uid.slice(-6) + " 完了";
+      }
+      pumpLip();
+    });
+  }
+
+  function onChunk(d) {
+    const uid = String(d.utterance_id != null ? d.utterance_id : "default");
+    activeUtteranceId = uid;
+    const ob = ordBuf[uid] || (ordBuf[uid] = { next: 0, held: {}, finalIdx: null });
+    const idx = Number.isFinite(Number(d.chunk_index)) && d.chunk_index !== null && d.chunk_index !== undefined
+      ? Number(d.chunk_index) : ob.next;
+    if (typeof d.committed_text === "string" && d.committed_text) {
+      capBuf[uid] = d.committed_text;
+    } else if (d.tts_commit_delta) {
+      capBuf[uid] = (capBuf[uid] || "") + d.tts_commit_delta;
+    }
+    if (capBuf[uid]) document.getElementById("captionLine").textContent = capBuf[uid];
+    if (idx < ob.next) return;
+    ob.held[idx] = { uid, idx, final: Boolean(d.is_final_chunk), meta: d.audio_meta, total: d.total_chunks };
+    if (d.is_final_chunk) ob.finalIdx = idx;
+    while (ob.held[ob.next]) {
+      lipQueue.push(ob.held[ob.next]);
+      delete ob.held[ob.next];
+      ob.next++;
+    }
+    if (ob.finalIdx !== null && ob.next > ob.finalIdx) {
+      delete ordBuf[uid];
+      delete capBuf[uid];
+    }
+    pumpLip();
+  }
+
+  function updateGaze(xy) {
+    if (!Array.isArray(xy) || xy.length < 2) return;
+    const x = Number(xy[0]) || 0;
+    const y = Number(xy[1]) || 0;
+    const nx = x <= 1.0 && y <= 1.0 ? x : Math.min(1, Math.max(0, x / 1920));
+    const ny = x <= 1.0 && y <= 1.0 ? y : Math.min(1, Math.max(0, y / 1080));
+    const dot = document.getElementById("gazeDot");
+    dot.style.left = Math.round(8 + nx * 84) + "%";
+    dot.style.top = Math.round(12 + ny * 76) + "%";
+    document.getElementById("gazeCoord").textContent = "gaze: " + Math.round(x) + "," + Math.round(y);
+  }
+
+  async function api(path, method = "GET", body = null) {
+    const opts = { method, headers: {} };
+    if (body !== null) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    return await res.json();
+  }
+
+  function syncPolicyUI(policy, unlocks) {
+    if (!policy) return;
+    document.querySelectorAll("[data-presence]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.presence === policy.presence_mode);
+    });
+    document.querySelectorAll("[data-obs]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.obs === policy.observation_mode);
+    });
+    const sel = document.getElementById("precheckSelect");
+    if (policy.precheck_mode) sel.value = policy.precheck_mode;
+    const cats = policy.privacy_categories || {};
+    document.querySelectorAll("#privacyChecks input[data-cat]").forEach((cb) => {
+      cb.checked = Boolean(cats[cb.dataset.cat]);
+    });
+    activeUnlocks = Array.isArray(unlocks) ? unlocks : [];
+    renderUnlockBadge();
+  }
+
+  function renderUnlockBadge() {
+    const badge = document.getElementById("unlockBadge");
+    if (!activeUnlocks.length) {
+      badge.classList.add("hidden");
+      return;
+    }
+    const first = activeUnlocks[0];
+    const rem = Math.max(0, Math.round(Number(first.remaining_sec) || 0));
+    document.getElementById("unlockText").textContent = "UNLOCK: " + first.scope + " (" + rem + "s)";
+    badge.classList.remove("hidden");
+  }
+
+  setInterval(() => {
+    if (!activeUnlocks.length) return;
+    activeUnlocks = activeUnlocks
+      .map((u) => Object.assign({}, u, { remaining_sec: (Number(u.remaining_sec) || 0) - 1 }))
+      .filter((u) => u.remaining_sec > 0);
+    renderUnlockBadge();
+  }, 1000);
+
+  async function refreshAll() {
+    try {
+      const st = await api("/v1/status");
+      document.getElementById("connDot").classList.add("online");
+      document.getElementById("focusBadge").textContent = st.focus_state || "MICRO_PAUSE";
+      document.getElementById("projectBadge").textContent = "project: " + (st.active_project || "-");
+      document.getElementById("engramBadge").textContent = st.engram_online ? ":18080 online" : ":18080 degraded";
+      syncPolicyUI(st.policy, st.active_unlocks);
+      renderScheduler(st.scheduler);
+      renderProposals();
+      renderModsAndGlossary();
+      loadActions();
+      loadJobs();
+    } catch (_) {
+      document.getElementById("connDot").classList.remove("online");
+    }
+  }
+
+  function renderScheduler(s) {
+    if (s && typeof s === "object") schedSnap = s;
+    s = schedSnap;
+    if (!s) return;
+    const q = s.queue_depths || s.queues || s.queue || s;
+    const g = (k) => {
+      const lk = k.toLowerCase();
+      let v = q[k] ?? q[lk] ?? q[k + "_queue"] ?? q[lk + "_queue"] ?? 0;
+      if (v && typeof v === "object") v = v.depth ?? v.queued ?? (Array.isArray(v) ? v.length : 0);
+      return Number(v) || 0;
+    };
+    const pc = Number(s.preempt_count) || 0;
+    document.getElementById("schedulerBadge").textContent =
+      "NPU P0:" + g("P0") + " P1:" + g("P1") + " P2:" + g("P2") + " ⚡" + pc;
+  }
+
+  async function refreshScheduler() {
+    try {
+      const st = await api("/v1/status");
+      renderScheduler(st.scheduler);
+    } catch (_) {}
+  }
+
+  const ACTIVE_JOB = { queued: 1, running: 1, waiting_callback: 1 };
+
+  function upsertJob(raw) {
+    const j = (raw && raw.job && typeof raw.job === "object") ? Object.assign({}, raw, raw.job) : raw;
+    const id = j && (j.job_id || j.id);
+    if (!id) return;
+    const prev = jobs[id] || {};
+    jobs[id] = Object.assign(prev, j, { job_id: id, _t: Date.now() });
+    renderJobs();
+  }
+
+  async function loadJobs() {
+    try {
+      const r = await api("/v1/jobs");
+      (r.jobs || []).forEach((j) => { if (j && j.job_id && !jobs[j.job_id]) jobs[j.job_id] = Object.assign({ _t: 0 }, j); });
+      renderJobs();
+    } catch (_) {}
+  }
+
+  function renderJobs() {
+    const card = document.getElementById("jobsCard");
+    const list = document.getElementById("jobsList");
+    const all = Object.values(jobs);
+    const active = all.filter((j) => ACTIVE_JOB[j.status]);
+    const recent = all.filter((j) => !ACTIVE_JOB[j.status]).sort((a, b) => b._t - a._t).slice(0, 3);
+    Object.keys(jobs).forEach((k) => {
+      if (!ACTIVE_JOB[jobs[k].status] && recent.indexOf(jobs[k]) < 0) delete jobs[k];
+    });
+    list.innerHTML = "";
+    if (!active.length && !recent.length) { card.classList.add("hidden"); return; }
+    card.classList.remove("hidden");
+    active.concat(recent).forEach((j) => {
+      const isActive = Boolean(ACTIVE_JOB[j.status]);
+      const row = document.createElement("div");
+      row.className = "job-row" + (isActive ? "" : (j.status === "completed" ? " done" : " failed"));
+      const top = document.createElement("div");
+      top.className = "row-top";
+      const t = document.createElement("span");
+      t.textContent = (j.title || j.job_type || j.kind || j.job_id) + " · " + (j.status || "queued") +
+        (j.stage ? " / " + j.stage : "") + " [" + (j.worker_tier || "-") + "]";
+      top.appendChild(t);
+      if (isActive) {
+        const b = document.createElement("button");
+        b.className = "btn sm danger";
+        b.type = "button";
+        b.textContent = "キャンセル";
+        b.onclick = async () => {
+          try { await api("/v1/jobs/cancel", "POST", { job_id: j.job_id }); } catch (_) {}
+          setStatusText("ジョブのキャンセルを要求しました");
+        };
+        top.appendChild(b);
+      }
+      row.appendChild(top);
+      if (isActive) {
+        const tr = document.createElement("div");
+        tr.className = "bar-track";
+        const f = document.createElement("div");
+        f.className = "bar-fill";
+        f.style.width = Math.max(2, Math.min(100, Number(j.progress_pct) || 0)) + "%";
+        tr.appendChild(f);
+        row.appendChild(tr);
+      } else {
+        const s = document.createElement("div");
+        s.className = "meta-line";
+        s.textContent = "完了: " + (j.summary || j.result_summary || j.speech_text || j.error || "(要約なし)");
+        row.appendChild(s);
+      }
+      list.appendChild(row);
+    });
+  }
+
+  async function loadActions() {
+    try {
+      const r = await api("/v1/actions?include_tokens=1");
+      actionsData = Array.isArray(r.actions) ? r.actions : [];
+      renderActions();
+    } catch (_) {}
+  }
+
+  function renderActions() {
+    const card = document.getElementById("actionsCard");
+    const list = document.getElementById("actionsList");
+    list.innerHTML = "";
+    const items = actionsData.slice(-10);
+    if (!items.length) { card.classList.add("hidden"); return; }
+    card.classList.remove("hidden");
+    items.forEach((a) => {
+      const id = a.action_id || a.id;
+      const row = document.createElement("div");
+      row.className = "act-row";
+      const top = document.createElement("div");
+      top.className = "row-top";
+      const t = document.createElement("span");
+      t.textContent = a.title || a.summary || a.description || a.action_type || a.kind || id;
+      const tag = document.createElement("span");
+      tag.className = "st-tag " + (a.status || "");
+      tag.textContent = a.status || "?";
+      top.appendChild(t);
+      top.appendChild(tag);
+      row.appendChild(top);
+      if (a.status === "proposed" || a.status === "executed") {
+        const isP = a.status === "proposed";
+        const b = document.createElement("button");
+        b.className = "btn sm " + (isP ? "primary" : "");
+        b.type = "button";
+        b.textContent = isP ? "承認して実行 (Approve)" : "元に戻す (Rollback)";
+        b.onclick = async () => {
+          b.disabled = true;
+          const body = isP
+            ? { action_id: id, approval_token: a.approval_token || a.token || "" }
+            : { action_id: id, rollback_token: a.rollback_token || a.token || "" };
+          try {
+            const res = await api(isP ? "/v1/actions/approve" : "/v1/actions/rollback", "POST", body);
+            setStatusText((isP ? "承認: " : "ロールバック: ") + (res.status || res.error || "完了"));
+          } catch (_) { setStatusText("アクション要求に失敗しました"); }
+          await loadActions();
+          renderModsAndGlossary();
+        };
+        row.appendChild(b);
+      }
+      list.appendChild(row);
+    });
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : (n / 1024).toFixed(1) + " KB";
+  }
+
+  function onP2(nm, d) {
+    if (nm === "job_queued" || nm === "job_progress") {
+      upsertJob(d);
+    } else if (nm === "job_completed_callback") {
+      upsertJob(Object.assign({}, d, { status: d.status === "failed" ? "failed" : "completed", progress_pct: 100 }));
+      loadActions();
+    } else if (nm === "action_proposed") {
+      loadActions();
+    } else if (nm === "action_executed" || nm === "action_rolled_back") {
+      loadActions();
+      renderModsAndGlossary();
+    } else if (nm === "p2_preempted_retry") {
+      setStatusText("P2 ジョブがプリエンプトされ再試行します");
+      refreshScheduler();
+    }
+  }
+
+  async function renderProposals() {
+    const data = await api("/v1/proposals");
+    const items = data.proposals || [];
+    const card = document.getElementById("proposalCard");
+    const list = document.getElementById("proposalList");
+    list.innerHTML = "";
+    if (!items.length) { card.classList.add("hidden"); return; }
+    card.classList.remove("hidden");
+    items.forEach((p) => {
+      const row = document.createElement("div");
+      row.className = "proposal-item";
+      const txt = document.createElement("div");
+      txt.textContent = p.speech_text || p.title || "";
+      const acts = document.createElement("div");
+      acts.style.display = "flex";
+      acts.style.gap = "4px";
+      [["accept", "OK"], ["snooze", "後で"], ["dismiss", "今は集中"]].forEach(([act, label]) => {
+        const b = document.createElement("button");
+        b.className = "btn sm";
+        b.type = "button";
+        b.textContent = label;
+        b.onclick = async () => {
+          await api("/v1/proposals/respond", "POST", { proposal_id: p.proposal_id, action: act });
+          renderProposals();
+        };
+        acts.appendChild(b);
+      });
+      row.appendChild(txt);
+      row.appendChild(acts);
+      list.appendChild(row);
+    });
+  }
+
+  async function renderModsAndGlossary() {
+    const m = await api("/v1/mods/managed");
+    const tele = m.telemetry || {};
+    const pct = Math.min(100, Math.round((Number(tele.vault_usage_ratio) || 0) * 100));
+    const fill = document.getElementById("vaultBar");
+    fill.style.width = Math.max(3, pct) + "%";
+    fill.style.background = tele.storage_tier === "PRESSURE" ? "var(--danger)" : tele.storage_tier === "CONSOLIDATE" ? "var(--warn)" : "var(--ok)";
+    document.getElementById("storageMeta").textContent =
+      "Disk: " + (tele.disk_free_gb ?? "--") + " GB free (" + (tele.storage_tier || "-") + ") / Vault: " + (tele.vault_used_mb ?? 0) + " MB";
+
+    const ml = document.getElementById("managedList");
+    ml.innerHTML = "";
+    (m.managed_mods || []).forEach((item) => {
+      const r = document.createElement("div");
+      r.className = "list-row";
+      r.textContent = (item.mod_id || item.name) + " (" + (item.lifecycle_tier || "mod") + ")";
+      ml.appendChild(r);
+    });
+    if (!ml.children.length) ml.innerHTML = '<div class="meta-line">まだありません</div>';
+
+    const tl = document.getElementById("trashList");
+    tl.innerHTML = "";
+    (m.trash_mods || []).forEach((item) => {
+      const r = document.createElement("div");
+      r.className = "list-row";
+      const sp = document.createElement("span");
+      sp.textContent = item.trash_entry || item.name;
+      const b = document.createElement("button");
+      b.className = "btn sm";
+      b.type = "button";
+      b.textContent = "復元";
+      b.onclick = async () => {
+        await api("/v1/mods/managed/restore", "POST", { trash_entry: item.trash_entry || item.name });
+        renderModsAndGlossary();
+      };
+      r.appendChild(sp);
+      r.appendChild(b);
+      tl.appendChild(r);
+    });
+    if (!tl.children.length) tl.innerHTML = '<div class="meta-line">空です</div>';
+
+    const g = await api("/v1/sensory/glossary");
+    const entries = g.entries || [];
+    document.getElementById("glossaryCount").textContent = String(entries.length);
+    const gl = document.getElementById("glossaryList");
+    gl.innerHTML = "";
+    entries.slice(0, 12).forEach((e) => {
+      const r = document.createElement("div");
+      r.className = "list-row";
+      r.textContent = e.source_term + " → " + e.target_term + " [" + (e.scope || "global") + "]";
+      gl.appendChild(r);
+    });
+  }
+
+  document.querySelectorAll("[data-presence]").forEach((btn) => {
+    btn.onclick = async () => {
+      const res = await api("/v1/policy", "POST", { presence_mode: btn.dataset.presence });
+      syncPolicyUI(res.policy, res.active_unlocks);
+    };
+  });
+
+  document.querySelectorAll("[data-obs]").forEach((btn) => {
+    btn.onclick = async () => {
+      const res = await api("/v1/policy", "POST", { observation_mode: btn.dataset.obs });
+      syncPolicyUI(res.policy, res.active_unlocks);
+    };
+  });
+
+  document.getElementById("precheckSelect").onchange = async (e) => {
+    const res = await api("/v1/policy", "POST", { precheck_mode: e.target.value });
+    syncPolicyUI(res.policy, res.active_unlocks);
+  };
+
+  document.querySelectorAll("#privacyChecks input[data-cat]").forEach((cb) => {
+    cb.onchange = async () => {
+      const cats = {};
+      document.querySelectorAll("#privacyChecks input[data-cat]").forEach((el) => {
+        cats[el.dataset.cat] = el.checked;
+      });
+      const res = await api("/v1/policy", "POST", { privacy_categories: cats });
+      syncPolicyUI(res.policy, res.active_unlocks);
+    };
+  });
+
+  document.getElementById("relockBtn").onclick = async () => {
+    const res = await api("/v1/policy/privacy_unlock", "POST", { action: "revoke" });
+    activeUnlocks = res.active_unlocks || [];
+    renderUnlockBadge();
+    setStatusText("プライバシー保護を再ロックしました");
+  };
+
+  document.getElementById("btnScreenAsk").onclick = async () => {
+    setStatusText("画面を確認中...");
+    const res = await api("/v1/sensory/screen_ask", "POST", {
+      question: "今の画面の内容を分かりやすく翻訳して教えて",
+      speak_tts: true,
+      play_audio: false
+    });
+    if (res.status === "blocked") {
+      appendMsg("assistant", "プライバシー保護中の画面のため読み取りを遮断しました。");
+    } else {
+      appendMsg("assistant", res.speech_text || "画面の読み取りが完了しました。");
+      if (res.gaze_target_xy) updateGaze(res.gaze_target_xy);
+      if (res.audio_meta) playLipSync50Hz(res.audio_meta);
+    }
+    setStatusText("");
+  };
+
+  document.getElementById("btnVoiceToggle").onclick = async () => {
+    if (!captureActive) {
+      await api("/v1/sensory/capture/start", "POST", { source: "mic", play_audio: false });
+      captureActive = true;
+      setStatusText("音声通訳 / 雑談セッション開始");
+    } else {
+      await api("/v1/sensory/capture/stop", "POST", {});
+      captureActive = false;
+      setStatusText("音声セッション停止");
+    }
+  };
+
+  document.getElementById("btnBargeIn").onclick = async () => {
+    flushLip();
+    setStatusText("Barge-In: 発声を即時停止しました");
+    try { await api("/v1/sensory/stop_tts", "POST", { record_barge_in: true }); } catch (_) {}
+  };
+
+  document.getElementById("btnSleep").onclick = async () => {
+    setStatusText("睡眠整理を実行中...");
+    await api("/v1/sleep/trigger", "POST", {});
+    await renderModsAndGlossary();
+    setStatusText("睡眠 .aimod 結晶化が完了しました");
+  };
+
+  document.getElementById("btnPlanCleanup").onclick = async () => {
+    const meta = document.getElementById("cleanupMeta");
+    meta.textContent = "見積もり中...";
+    try {
+      const r = await api("/v1/mods/managed/plan_cleanup", "POST", { propose_action: true });
+      const cands = Array.isArray(r.candidates) ? r.candidates : [];
+      const n = r.candidate_count ?? cands.length;
+      let bytes = r.estimated_reclaim_bytes ?? r.reclaim_bytes;
+      if (bytes === undefined && r.estimated_reclaim_kb !== undefined) bytes = Number(r.estimated_reclaim_kb) * 1024;
+      if (bytes === undefined && r.estimated_reclaim_mb !== undefined) bytes = Number(r.estimated_reclaim_mb) * 1048576;
+      meta.textContent = "候補 " + n + " 件 / 回収見込み " + fmtBytes(bytes);
+    } catch (_) {
+      meta.textContent = "見積もりに失敗しました";
+    }
+    await loadActions();
+    renderModsAndGlossary();
+  };
+
+  document.getElementById("chatForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("chatInput");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    appendMsg("user", text);
+    const res = await api("/v1/chat", "POST", {
+      text,
+      play_audio: document.getElementById("playAudio").checked,
+      stream_tts: document.getElementById("streamTts").checked
+    });
+    appendMsg("assistant", res.reply || "(応答なし)");
+    if (res.active_unlocks) { activeUnlocks = res.active_unlocks; renderUnlockBadge(); }
+    if (res.route === "glossary_upsert") renderModsAndGlossary();
+  };
+
+  const P2_EVENTS = ["job_queued", "job_progress", "job_completed_callback",
+    "action_proposed", "action_executed", "action_rolled_back", "p2_preempted_retry"];
+
+  function connectSSE() {
+    const es = new EventSource("/v1/events/stream");
+    const onPayload = (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.focus_state) document.getElementById("focusBadge").textContent = d.focus_state;
+        if (d.active_project) document.getElementById("projectBadge").textContent = "project: " + d.active_project;
+        if (d.emotion_hint || d.emotion) {
+          document.getElementById("emotionBadge").textContent = "emotion: " + (d.emotion_hint || d.emotion);
+        }
+        if (d.gaze_target_xy) updateGaze(d.gaze_target_xy);
+        const nm = d.type || ev.type;
+        if (nm === "tts_speech_chunk") { onChunk(d); return; }
+        if (nm === "stop_tts" || nm === "barge_in" || nm === "tts_stopped") { flushLip(); return; }
+        if (P2_EVENTS.indexOf(nm) >= 0) { onP2(nm, d); return; }
+        if (d.committed_text || d.provisional_text || d.speech_text) {
+          document.getElementById("captionLine").textContent =
+            d.committed_text || d.provisional_text || d.speech_text;
+        }
+        if (d.audio_meta) playLipSync50Hz(d.audio_meta);
+        if (d.type === "policy_change" && d.policy) syncPolicyUI(d.policy, activeUnlocks);
+        if (d.type === "privacy_unlock_change") { activeUnlocks = d.active_unlocks || []; renderUnlockBadge(); }
+        if (d.type === "ambient_proposal") renderProposals();
+        if (d.type === "sleep_consolidated") renderModsAndGlossary();
+        if (d.type === "build_log_error") {
+          const lb = document.getElementById("logErrBadge");
+          const cnt = Number(d.error_count) || 1;
+          lb.textContent = "⚠ Log Error: " + cnt;
+          lb.classList.remove("hidden");
+          loadActions();
+          renderProposals();
+        }
+      } catch (_) {}
+    };
+    ["message", "hud_relay", "hud_event", "screen_query", "ambient_screen_digest",
+     "screen_translate", "tts_speech", "live_caption",
+     "translate", "partner_reply", "ambient_proposal", "state_change",
+     "policy_change", "privacy_unlock_change", "sleep_consolidated", "build_log_error",
+     "avatar_state_change", "tts_speech_chunk", "stop_tts", "barge_in", "tts_stopped"].concat(P2_EVENTS).forEach((t) => {
+      es.addEventListener(t, onPayload);
+    });
+    es.onerror = () => {
+      document.getElementById("connDot").classList.remove("online");
+    };
+    es.onopen = () => {
+      document.getElementById("connDot").classList.add("online");
+    };
+  }
+
+  refreshAll();
+  connectSSE();
+  setInterval(refreshScheduler, 5000);
+})();
+</script>
+</body>
+</html>
