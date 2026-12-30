@@ -195,6 +195,7 @@ DEFAULT_HOTKEYS: dict[str, dict[str, Any]] = {
     "screen_ask": {"id": 102, "label": "Alt+Shift+Q", "modifiers": _MOD_FLAGS, "vk": 0x51, "enabled": True},
     "barge_in": {"id": 103, "label": "Alt+Shift+X", "modifiers": _MOD_FLAGS, "vk": 0x58, "enabled": True},
     "open_avatar": {"id": 104, "label": "Alt+Shift+A", "modifiers": _MOD_FLAGS, "vk": 0x41, "enabled": True},
+    "toggle_overlay_lock": {"id": 105, "label": "Alt+Shift+L", "modifiers": _MOD_FLAGS, "vk": 0x4C, "enabled": True},
 }
 
 MENU_COMMANDS: list[tuple[int, str, str]] = [
@@ -214,6 +215,8 @@ _PRESENCE_MODES: dict[str, str] = {
     "presence_adaptive": "adaptive_learned",
     "presence_companion": "companion_chat",
     "presence_silent": "strict_silence",
+    "presence_rom": "silent_observer_rom",
+    "presence_murmur": "murmur_observer",
 }
 
 # メニュー内の区切り線を挿入する直前のコマンドキー
@@ -452,6 +455,10 @@ class Win32TraySupervisor:
         self._cmd_by_id = {cid: key for cid, key, _ in MENU_COMMANDS}
         self._cmd_by_id[1000] = "open_gui"
         self._cmd_by_id[1011] = "toggle_lang"
+        self._cmd_by_id[1012] = "presence_rom"
+        self._cmd_by_id[1013] = "presence_murmur"
+        self._cmd_by_id[1014] = "toggle_overlay"
+        self._cmd_by_id[1015] = "toggle_overlay_lock"
         self._hotkey_by_id = {int(cfg["id"]): name for name, cfg in self.hotkeys.items()}
         self._last_presence: str | None = None
         self._ui_lang: str = load_ui_prefs(self._runtime_dir()).get("lang", "ja")
@@ -566,13 +573,25 @@ class Win32TraySupervisor:
             return spec
 
         lang = self._get_lang()
+        overlay_locked = False
+        get_ov = getattr(self.daemon, "get_overlay_status", None)
+        if callable(get_ov):
+            try:
+                ov_st = get_ov()
+                overlay_locked = bool((ov_st.get("config") or {}).get("locked", False))
+            except Exception:
+                overlay_locked = False
         native_items: list[tuple[int, str, str]] = [
             (1000, "open_gui", t("tray_open_gui", lang)),
+            (1014, "toggle_overlay", t("tray_toggle_overlay", lang)),
+            (1015, "toggle_overlay_lock", t("tray_toggle_overlay_lock", lang)),
             (1002, "open_avatar", t("tray_open_avatar", lang)),
             (1001, "open_hud", t("tray_open_hud", lang)),
             (1003, "presence_adaptive", t("tray_presence_adaptive", lang)),
             (1004, "presence_companion", t("tray_presence_companion", lang)),
             (1005, "presence_silent", t("tray_presence_silent", lang)),
+            (1012, "presence_rom", t("tray_presence_rom", lang)),
+            (1013, "presence_murmur", t("tray_presence_murmur", lang)),
             (1006, "screen_ask", t("tray_screen_ask", lang)),
             (1007, "barge_in", t("tray_barge_in", lang)),
             (1008, "sleep_consolidate", t("tray_sleep_consolidate", lang)),
@@ -580,10 +599,12 @@ class Win32TraySupervisor:
             (1011, "toggle_lang", t("tray_lang_toggle", lang)),
             (1010, "exit", t("tray_exit", lang)),
         ]
-        native_sep_after = {"open_hud", "presence_silent", "revoke_unlocks", "toggle_lang"}
+        native_sep_after = {"open_hud", "presence_murmur", "revoke_unlocks", "toggle_lang"}
         spec = []
         for cmd_id, key, label in native_items:
-            checked = key in _PRESENCE_MODES and _PRESENCE_MODES[key] == current
+            checked = (key in _PRESENCE_MODES and _PRESENCE_MODES[key] == current) or (
+                key == "toggle_overlay_lock" and overlay_locked
+            )
             spec.append(
                 {"type": "item", "id": cmd_id, "key": key, "label": label, "checked": checked, "enabled": True}
             )
@@ -615,12 +636,20 @@ class Win32TraySupervisor:
                 result.update(
                     self._open_url(f"{self.base_url}/avatar", prefer_app_window=self.enable_native_gui_menu)
                 )
+            elif cmd_key in ("toggle_overlay", "toggle_overlay_lock"):
+                action = "toggle" if cmd_key == "toggle_overlay" else "toggle_lock"
+                handler = getattr(d, "handle_overlay_action", None)
+                if callable(handler):
+                    res = handler(action, spawn_process=not self.headless_dry_run)
+                    result.update({"ok": True, "result": res})
+                else:
+                    result["error"] = "overlay_unsupported"
             elif cmd_key == "toggle_lang":
                 cur_lang = self._get_lang()
                 nxt_lang = "en" if cur_lang == "ja" else "ja"
-                save_ui_prefs(self._runtime_dir(), {"lang": nxt_lang})
+                saved_prefs = save_ui_prefs(self._runtime_dir(), {"lang": nxt_lang})
                 self._ui_lang = nxt_lang
-                self._publish("ui_prefs_updated", {"lang": nxt_lang, "source": "tray"})
+                self._publish("ui_prefs_updated", {**saved_prefs, "source": "tray"})
                 if self._icon_added and self._hwnd and self._hicon and _IS_WINDOWS:
                     try:
                         api = _get_api()
@@ -644,7 +673,11 @@ class Win32TraySupervisor:
                 )
                 result.update({"ok": True, "result": res})
             elif cmd_key == "barge_in":
-                res = d.voice_relay.stop_tts()
+                stopper = getattr(d, "stop_voice_speech", None)
+                if callable(stopper):
+                    res = stopper(reason="tray_barge_in")
+                else:
+                    res = d.voice_relay.stop_tts(reason="tray_barge_in")
                 result.update({"ok": True, "result": res})
             elif cmd_key == "sleep_consolidate":
                 res = d.sleep.run_sleep_cycle(glossary_curator=d.glossary)
@@ -676,7 +709,22 @@ class Win32TraySupervisor:
             res = self.dispatch_command("open_hud")
             res["hotkey"] = hotkey_name
             return res
-        if hotkey_name in ("screen_ask", "barge_in", "open_avatar"):
+        if hotkey_name == "toggle_overlay_lock":
+            res = self.dispatch_command("toggle_overlay_lock")
+            res["hotkey"] = hotkey_name
+            return res
+        if hotkey_name == "open_avatar":
+            if (
+                self.enable_native_gui_menu
+                and self.open_url_cb is None
+                and callable(getattr(self.daemon, "handle_overlay_action", None))
+            ):
+                res = self.dispatch_command("toggle_overlay")
+            else:
+                res = self.dispatch_command("open_avatar")
+            res["hotkey"] = hotkey_name
+            return res
+        if hotkey_name in ("screen_ask", "barge_in"):
             res = self.dispatch_command(hotkey_name)
             res["hotkey"] = hotkey_name
             return res

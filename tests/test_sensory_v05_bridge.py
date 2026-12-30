@@ -10,10 +10,12 @@ import threading
 import time
 from pathlib import Path
 
+from reverie.avatar.lipsync_synth import synthesize_text_lipsync_50hz
 from reverie.config import ReverieConfig
 from reverie.senses.win32_probe import WindowSnapshot
 from reverie.sensory.screen_query_bridge import parse_screen_query_intent
 from reverie.server.daemon import ReverieDaemon
+from reverie.ui_i18n import load_ui_prefs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _mock_engram_v05 import MockEngramV05Server
@@ -219,13 +221,155 @@ def test_voice_duplex_three_chunks_barge_in_and_50hz_sse_relay() -> None:
             assert (time.monotonic() - t_close) < 1.0, "SSE relay close took >= 1.0s"
 
 
+def test_synthesize_text_lipsync_50hz_ja_en_and_latency() -> None:
+    t0 = time.perf_counter()
+    ja_meta = synthesize_text_lipsync_50hz("あいうえおー、んっ。こんにちは！")
+    ja_ms = (time.perf_counter() - t0) * 1000.0
+    assert ja_ms < 5.0, f"Japanese 50Hz lipsync synthesis too slow: {ja_ms:.2f} ms"
+    assert ja_meta["sample_rate_hz"] == 50
+    assert ja_meta["duration_ms"] == len(ja_meta["rms_envelope_50hz"]) * 20
+    ja_visemes = {p["viseme"] for p in ja_meta["viseme_peaks"]}
+    for v in ("aa", "ii", "uu", "ee", "oo", "sil"):
+        assert v in ja_visemes, f"Missing vowel {v!r} in {ja_visemes}"
+
+    t1 = time.perf_counter()
+    en_meta = synthesize_text_lipsync_50hz("Hello Reverie partner, audio online!")
+    en_ms = (time.perf_counter() - t1) * 1000.0
+    assert en_ms < 5.0, f"English 50Hz lipsync synthesis too slow: {en_ms:.2f} ms"
+    assert en_meta["sample_rate_hz"] == 50 and len(en_meta["rms_envelope_50hz"]) >= 20
+    en_visemes = {p["viseme"] for p in en_meta["viseme_peaks"]}
+    assert {"aa", "ee", "ii", "oo", "sil"}.issubset(en_visemes), f"Unexpected English visemes: {en_visemes}"
+
+
+def test_phase8_chat_tts_policy_game_mute_and_voice_stop() -> None:
+    import urllib.request
+
+    no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _post(url: str, body: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with no_proxy.open(req, timeout=5.0) as resp:
+            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+
+    with tempfile.TemporaryDirectory() as tmp, MockEngramV05Server() as mock_engram:
+        rt_dir = Path(tmp) / "runtime"
+        cfg = ReverieConfig.from_runtime_dir(
+            rt_dir,
+            port=0,
+            engram_url=mock_engram.base_url,
+            allow_os_audio_playback=False,  # Strictly silent on real speakers during tests
+        )
+        with ReverieDaemon(cfg, enable_background_loop=False, enable_sse_relay=False) as daemon:
+            daemon.probe.set_synthetic_snapshot(
+                WindowSnapshot(
+                    hwnd=20, pid=30, foreground_exe="Code.exe", foreground_title="app.py",
+                    idle_sec=2.0, is_fullscreen_or_busy=False, captured_at=time.time(),
+                )
+            )
+            daemon.run_sense_tick()
+
+            # 1. Default tts_voice_enabled=True -> POST /v1/chat relays TTS to mock :18080 (play_audio clamped False)
+            tts_before = mock_engram.tts_call_count
+            c1, r1 = _post(f"{daemon.base_url}/v1/chat", {"text": "こんにちは、調子どう？"})
+            assert c1 == 200 and r1["status"] == "ok"
+            assert mock_engram.tts_call_count == tts_before + 1
+            assert r1["tts"]["tts_spoken"] is True and r1["tts"]["mode"] == "engram_tts"
+            assert r1["tts"]["play_audio"] is False
+
+            # 2. Disable tts_voice_enabled persistently -> silent 50Hz lip-sync without upstream TTS call
+            c_pref, r_pref = _post(f"{daemon.base_url}/v1/ui/prefs", {"tts_voice_enabled": False})
+            assert c_pref == 200 and r_pref["tts_voice_enabled"] is False
+            assert load_ui_prefs(rt_dir)["tts_voice_enabled"] is False
+
+            tts_mid = mock_engram.tts_call_count
+            c2, r2 = _post(f"{daemon.base_url}/v1/chat", {"text": "無音モードテストだよ"})
+            assert c2 == 200 and mock_engram.tts_call_count == tts_mid
+            assert r2["tts"]["tts_spoken"] is False and r2["tts"]["mode"] == "silent_lipsync"
+            assert len(r2["tts"]["audio_meta"]["rms_envelope_50hz"]) >= 10
+
+            # 3. Re-enable TTS, verify murmur_observer & silent_observer_rom force play_audio=False
+            _post(f"{daemon.base_url}/v1/ui/prefs", {"tts_voice_enabled": True, "auto_mute_tts_in_game": True})
+            for restricted_mode in ("murmur_observer", "silent_observer_rom"):
+                daemon.policy.update({"presence_mode": restricted_mode})
+                tts_cur = mock_engram.tts_call_count
+                cm, rm = _post(f"{daemon.base_url}/v1/chat", {"text": "プレゼンス確認"})
+                assert cm == 200 and mock_engram.tts_call_count == tts_cur
+                assert rm["tts"]["play_audio"] is False and rm["tts"]["reason"] == restricted_mode
+
+            # 4. Auto-mute in active fullscreen game (IMMERSIVE_LOCK)
+            daemon.policy.update({"presence_mode": "companion_chat"})
+            daemon.probe.set_synthetic_snapshot(
+                WindowSnapshot(
+                    hwnd=21, pid=31, foreground_exe="HeavyGame.exe", foreground_title="3D Action Game",
+                    idle_sec=0.1, is_fullscreen_or_busy=True, captured_at=time.time(),
+                )
+            )
+            daemon.run_sense_tick()
+            tts_game = mock_engram.tts_call_count
+            cg, rg = _post(f"{daemon.base_url}/v1/chat", {"text": "ゲーム中だよ"})
+            assert cg == 200 and mock_engram.tts_call_count == tts_game
+            assert rg["tts"]["play_audio"] is False and rg["tts"]["reason"] == "auto_muted_in_game"
+
+            # 5. POST /v1/voice/stop calls upstream /v1/voice/tts/stop, clears speaking & broadcasts tts_stop SSE
+            stop_events: list[dict] = []
+            sse_ready = threading.Event()
+
+            def _watch_stop() -> None:
+                conn = http.client.HTTPConnection("127.0.0.1", daemon.bound_port, timeout=4.0)
+                conn.request("GET", "/v1/events/stream?replay=0&max_events=2&timeout_sec=3.0")
+                resp = conn.getresponse()
+                sse_ready.set()
+                buf: list[str] = []
+                ev_name = ""
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    s = line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if s.startswith("event:"):
+                        ev_name = s[6:].strip()
+                    elif s.startswith("data:"):
+                        buf.append(s[5:].strip())
+                    elif s == "" and buf:
+                        parsed = json.loads("\n".join(buf))
+                        parsed["_sse_event"] = ev_name
+                        stop_events.append(parsed)
+                        buf.clear()
+                        if ev_name == "tts_stop":
+                            break
+                conn.close()
+
+            t_sse = threading.Thread(target=_watch_stop, daemon=True)
+            t_sse.start()
+            assert sse_ready.wait(timeout=2.0)
+            time.sleep(0.05)
+
+            daemon.voice_relay.mark_speaking_started("utt_active_1", ttl_sec=10.0)
+            assert daemon.voice_relay.is_speaking_active() is True
+            cs, rs = _post(f"{daemon.base_url}/v1/voice/stop", {"reason": "test_stop"})
+            assert cs == 200 and rs["status"] == "ok"
+            assert daemon.voice_relay.is_speaking_active() is False
+            assert any(c.get("path") == "/v1/voice/tts/stop" for c in mock_engram.calls)
+            t_sse.join(timeout=3.0)
+            assert any(e.get("_sse_event") == "tts_stop" or e.get("type") == "tts_stop" for e in stop_events), (
+                f"Expected tts_stop SSE event, got {stop_events}"
+            )
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     test_spatial_screen_query_and_two_slot_budget()
     test_ambient_screen_learn_and_glossary_curator_protection()
     test_voice_duplex_three_chunks_barge_in_and_50hz_sse_relay()
-    print("[PASS] test_sensory_v05_bridge.py (3/3)")
+    test_synthesize_text_lipsync_50hz_ja_en_and_latency()
+    test_phase8_chat_tts_policy_game_mute_and_voice_stop()
+    print("[PASS] test_sensory_v05_bridge.py (5/5)")
     return 0
 
 

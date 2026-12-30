@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_COMMIT_MESSAGE = "feat: initial public release of reverie-core v0.3.2"
+DEFAULT_COMMIT_MESSAGE = "feat: initial public release of reverie-core v0.8.0"
 RELEASE_GIT_USER_NAME = "reverie-core-release"
 RELEASE_GIT_USER_EMAIL = "release@reverie-core.local"
 SYNTHETIC_IP_MARKER = "# synthetic-test-ip"
@@ -64,6 +64,7 @@ REQUIRED_RELEASE_FILES = (
     "SETUP-REVERIE.bat",
     "START-REVERIE-TRAY.bat",
     "OPEN-REVERIE-GUI.bat",
+    "OPEN-REVERIE-OVERLAY.bat",
     "PREVIEW-REVERIE-DEMO.bat",
     "sdk/godot_csharp/ReveriePartnerClient.cs",
 )
@@ -72,6 +73,14 @@ _RFC1918_PATTERNS = (
     re.compile(r"(?<![\d.])10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?!\d)"),
     re.compile(r"(?<![\d.])192\.168\.\d{1,3}\.\d{1,3}(?!\d)"),
     re.compile(r"(?<![\d.])172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?!\d)"),
+)
+
+_PUSH_PROTECTION_PATTERNS = (
+    re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}\b"),
+    re.compile(r"\bgithub_pat_[0-9A-Za-z_]{20,}\b"),
+    re.compile(r"\bglpat-[0-9A-Za-z_\-]{16,}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{16,}\b"),
 )
 
 _GIT_TIMEOUT_SEC = 300
@@ -254,6 +263,10 @@ def _scan_lines(
             counters["lan_ip"] += 1
             if counters["lan_ip"] <= limit_per_kind:
                 violations.append(f"unannotated_private_lan_ip: {label}:{lineno}")
+        if any(p.search(line) for p in _PUSH_PROTECTION_PATTERNS):
+            counters["secret_pat"] = counters.get("secret_pat", 0) + 1
+            if counters["secret_pat"] <= limit_per_kind:
+                violations.append(f"push_protection_token_pattern: {label}:{lineno}")
 
 
 def audit_public_git_repo(

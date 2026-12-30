@@ -14,6 +14,7 @@ from pathlib import Path
 
 __all__ = [
     "launch_avatar_window",
+    "spawn_mascot_overlay",
     "spawn_native_gui",
 ]
 
@@ -103,3 +104,46 @@ def spawn_native_gui(
         return True
     except Exception:
         return False
+
+
+def spawn_mascot_overlay(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 18090,
+    runtime_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    locked: bool | None = None,
+) -> subprocess.Popen[bytes] | None:
+    """Spawn the isolated Win32 per-pixel alpha desktop mascot overlay (`pythonw.exe -m reverie.overlay`)."""
+    root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[3]
+    pyw = _resolve_pythonw(root)
+    cmd = [
+        str(pyw),
+        "-m",
+        "reverie.overlay",
+        "--host",
+        str(host or "127.0.0.1"),
+        "--port",
+        str(int(port)),
+    ]
+    if runtime_dir is not None:
+        cmd.extend(["--runtime-dir", str(Path(runtime_dir).resolve())])
+    if locked is True:
+        cmd.append("--locked")
+
+    flags = 0
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    try:
+        return subprocess.Popen(
+            cmd,
+            cwd=str(root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+    except Exception:
+        return None

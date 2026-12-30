@@ -15,8 +15,10 @@ from __future__ import annotations
 import argparse
 import ctypes
 from ctypes import wintypes
+import gc
 import importlib.util
 import json
+import math
 import os
 import queue
 import socket
@@ -82,9 +84,51 @@ PALETTE: dict[str, str] = {
     "btn_hover": "#1E2D45",
 }
 
+# C: drive hard-floor badge styles: state -> (i18n key, bg, fg)
+FLOOR_BADGE_STYLES: dict[str, tuple[str, str, str]] = {
+    "ready": ("badge_floor_ready", "#0B3B2C", PALETTE["emerald"]),
+    "consolidate": ("badge_floor_consolidate", "#3B2A0C", PALETTE["amber"]),
+    "freeze": ("badge_floor_freeze", "#3B1219", PALETTE["red"]),
+}
+
+# Short sub-tab titles for Tab 3 lower sub-notebook (prefs, mods vault, glossary)
+MEM_SUBTAB_TITLES: dict[str, tuple[str, str, str]] = {
+    "ja": ("学習済み嗜好", ".aimod Vault", "動的用語集"),
+    "en": ("Preferences", ".aimod Vault", "Glossary"),
+}
+
+
+def _as_float(value: Any, default: float | None = None) -> float | None:
+    """Best-effort finite float conversion (returns `default` on failure)."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
 OUTFIT_CHOICES = ("maid", "hoodie", "yukata", "navy_dress", "fantasy", "bikini")
 EMOTION_CHOICES = ("cheerful", "gentle", "warm", "curious", "proud", "sleepy", "neutral")
 PRIVACY_SCOPES = ("password_managers", "private_browsing", "auth_payment", "secret_files", "all")
+OVERLAY_SCALE_CHOICES = ("50%", "75%", "100%", "125%", "150%")
+_OVERLAY_SCALE_MAP: dict[str, float] = {
+    "50%": 0.5,
+    "75%": 0.75,
+    "100%": 1.0,
+    "125%": 1.25,
+    "150%": 1.5,
+}
+
+
+def _scale_to_combo_label(scale: float) -> str:
+    best_lbl = "100%"
+    best_diff = 999.0
+    for lbl, val in _OVERLAY_SCALE_MAP.items():
+        d = abs(float(scale) - val)
+        if d < best_diff:
+            best_diff = d
+            best_lbl = lbl
+    return best_lbl
 
 
 def _configure_utf8_stdio() -> None:
@@ -269,8 +313,12 @@ class _DirectLoopbackHttp:
             raw = err.read().decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    parsed = {"error": f"http_{err.code}", "message": str(parsed)[:300]}
+                elif not parsed.get("message"):
+                    parsed["message"] = str(parsed.get("error") or err.reason or "")[:300]
             except Exception:
-                parsed = {"error": f"http_{err.code}", "message": raw[:300]}
+                parsed = {"error": f"http_{err.code}", "message": (raw.strip() or str(err.reason or ""))[:300]}
             return int(err.code), parsed
 
 
@@ -309,12 +357,15 @@ class ReverieNativePartnerApp:
 
         saved = load_ui_prefs(self.runtime_dir)
         self.lang: str = normalize_lang(initial_lang) if initial_lang else str(saved.get("lang", "ja"))
+        self._init_tts_voice_enabled: bool = bool(saved.get("tts_voice_enabled", True))
+        self._init_auto_mute_tts_in_game: bool = bool(saved.get("auto_mute_tts_in_game", True))
 
         self._started_mono = time.perf_counter()
         self._stop_event = threading.Event()
         self._ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._closed = False
         self._sse_resp: Any = None
+        self._sse_sock: Any = None
 
         self._last_status: dict[str, Any] = {}
         self._brain_state: str = "connecting"  # connecting | engram_loading | paired_online | standalone_demo | offline
@@ -325,6 +376,25 @@ class ReverieNativePartnerApp:
         self._actions_by_id: dict[str, dict[str, Any]] = {}
         self._trash_entries: list[str] = []
         self._last_lang_switch_ms = 0.0
+        self._floor_tele: dict[str, Any] = {}
+        self._vault_used_mb: float = 0.0
+        self._scan_total: int = 0
+        self._scan_status: str = "-"
+        self._limits_loaded = False
+        self._mesh_hub_online = False
+        self._study_row_targets: dict[str, str] = {}
+        self._latest_murmur: dict[str, Any] | None = None
+        self._taxonomy_summary: dict[str, Any] = {}
+        self._avatar_profiles: list[dict[str, Any]] = []
+        self._profile_label_to_id: dict[str, str] = {}
+        self._profile_id_to_label: dict[str, str] = {}
+        self._render_mode_code: str = "auto"
+        self._render_mode_label_to_code: dict[str, str] = {}
+        self._render_mode_code_to_label: dict[str, str] = {}
+        self._overlay_state: dict[str, Any] = {
+            "running": False,
+            "config": {"enabled": False, "locked": False, "hover_fade_when_locked": True},
+        }
 
         self.root = tk.Tk()
         if self.withdraw:
@@ -438,6 +508,31 @@ class ReverieNativePartnerApp:
         style.map("Dark.TRadiobutton", background=[("active", PALETTE["surface"])])
 
         style.configure(
+            "Dark.TCheckbutton",
+            background=PALETTE["surface"],
+            foreground=PALETTE["text"],
+            indicatorcolor=PALETTE["input"],
+            font=(font_family, 9),
+        )
+        style.map(
+            "Dark.TCheckbutton",
+            background=[("active", PALETTE["surface"])],
+            indicatorcolor=[("selected", PALETTE["emerald"])],
+        )
+        style.configure(
+            "Card.TCheckbutton",
+            background=PALETTE["surface"],
+            foreground=PALETTE["text"],
+            indicatorcolor=PALETTE["input"],
+            font=(font_family, 9),
+        )
+        style.map(
+            "Card.TCheckbutton",
+            background=[("active", PALETTE["surface"])],
+            indicatorcolor=[("selected", PALETTE["emerald"])],
+        )
+
+        style.configure(
             "Dark.TNotebook",
             background=PALETTE["bg"],
             borderwidth=0,
@@ -482,13 +577,71 @@ class ReverieNativePartnerApp:
             insertcolor=PALETTE["text"],
             bordercolor=PALETTE["border"],
         )
-        style.configure(
-            "Dark.TCombobox",
-            fieldbackground=PALETTE["input"],
-            background=PALETTE["surface"],
-            foreground=PALETTE["text"],
-            bordercolor=PALETTE["border"],
-        )
+        _combo_cfg = {
+            "fieldbackground": "#0F172A",
+            "background": "#162235",
+            "foreground": "#F8FAFC",
+            "arrowcolor": "#38BDF8",
+            "bordercolor": "#334155",
+            "lightcolor": "#334155",
+            "darkcolor": "#334155",
+            "selectbackground": "#0284C7",
+            "selectforeground": "#F8FAFC",
+            "insertcolor": "#F8FAFC",
+            "padding": (6, 3),
+        }
+        _combo_map = {
+            "fieldbackground": [
+                ("disabled", "#0B1120"),
+                ("readonly", "focus", "#162235"),
+                ("readonly", "active", "#162235"),
+                ("readonly", "#0F172A"),
+                ("focus", "#162235"),
+                ("!disabled", "#0F172A"),
+            ],
+            "foreground": [
+                ("disabled", "#94A3B8"),
+                ("readonly", "#F8FAFC"),
+                ("!disabled", "#F8FAFC"),
+            ],
+            "background": [
+                ("disabled", "#0F172A"),
+                ("pressed", "#0284C7"),
+                ("active", "#1E2D45"),
+                ("readonly", "#162235"),
+                ("!disabled", "#162235"),
+            ],
+            "arrowcolor": [
+                ("disabled", "#64748B"),
+                ("pressed", "#F8FAFC"),
+                ("active", "#7DD3FC"),
+                ("!disabled", "#38BDF8"),
+            ],
+            "bordercolor": [
+                ("focus", "#38BDF8"),
+                ("active", "#38BDF8"),
+                ("!disabled", "#334155"),
+            ],
+            "selectbackground": [
+                ("readonly", "focus", "#0284C7"),
+                ("readonly", "#0F172A"),
+                ("focus", "#0284C7"),
+            ],
+            "selectforeground": [
+                ("readonly", "#F8FAFC"),
+                ("focus", "#F8FAFC"),
+            ],
+        }
+        style.configure("TCombobox", **_combo_cfg)
+        style.map("TCombobox", **_combo_map)
+        style.configure("Dark.TCombobox", **_combo_cfg)
+        style.map("Dark.TCombobox", **_combo_map)
+        # Ensure opened Combobox dropdown popup Listbox uses matching high-contrast dark colors
+        self.root.option_add("*TCombobox*Listbox.background", "#0F172A")
+        self.root.option_add("*TCombobox*Listbox.foreground", "#F8FAFC")
+        self.root.option_add("*TCombobox*Listbox.selectBackground", "#0284C7")
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#F8FAFC")
+        self.root.option_add("*TCombobox*Listbox.font", (font_family, 9))
         style.configure(
             "Amber.Horizontal.TProgressbar",
             troughcolor=PALETTE["input"],
@@ -591,9 +744,9 @@ class ReverieNativePartnerApp:
         self.lbl_footer_port = ttk.Label(footer, text="", style="CardMuted.TLabel")
         self.lbl_footer_port.pack(side="right")
 
-    def _make_card(self, parent: tk.Widget, padding: tuple[int, int] = (12, 10)) -> ttk.Frame:
+    def _make_card(self, parent: tk.Widget, padding: tuple[int, int] = (12, 10), pady: int = 8) -> ttk.Frame:
         outer = tk.Frame(parent, bg=PALETTE["border"], padx=1, pady=1)
-        outer.pack(fill="x", pady=(0, 8))
+        outer.pack(fill="x", pady=(0, pady))
         card = ttk.Frame(outer, style="Card.TFrame", padding=padding)
         card.pack(fill="both", expand=True)
         return card
@@ -633,10 +786,51 @@ class ReverieNativePartnerApp:
             style="Dark.TRadiobutton",
             command=lambda: self._on_presence_change("strict_silence"),
         )
-        self.rb_silent.pack(side="left")
+        self.rb_silent.pack(side="left", padx=(0, 14))
+        self.rb_rom_study = ttk.Radiobutton(
+            row_p,
+            text="",
+            value="silent_observer_rom",
+            variable=self.var_presence,
+            style="Dark.TRadiobutton",
+            command=lambda: self._on_presence_change("silent_observer_rom"),
+        )
+        self.rb_rom_study.pack(side="left", padx=(0, 14))
+        self.rb_murmur_study = ttk.Radiobutton(
+            row_p,
+            text="",
+            value="murmur_observer",
+            variable=self.var_presence,
+            style="Dark.TRadiobutton",
+            command=lambda: self._on_presence_change("murmur_observer"),
+        )
+        self.rb_murmur_study.pack(side="left")
 
         self.lbl_presence_info = ttk.Label(c_pres, text="", style="CardMuted.TLabel")
         self.lbl_presence_info.pack(anchor="w", pady=(2, 0))
+
+        # Live Text-Only Murmur & Activity Confirmation Card
+        c_mrm = self._make_card(self.tab_partner)
+        self.lbl_sec_murmur = ttk.Label(c_mrm, text="", style="Section.TLabel")
+        self.lbl_sec_murmur.pack(anchor="w")
+        self.lbl_murmur_latest = ttk.Label(
+            c_mrm, text="", style="Card.TLabel", wraplength=880, justify="left"
+        )
+        self.lbl_murmur_latest.pack(anchor="w", fill="x", pady=(4, 6))
+        row_mrm = ttk.Frame(c_mrm, style="Card.TFrame")
+        row_mrm.pack(fill="x")
+        self.btn_murmur_now = ttk.Button(
+            row_mrm, text="", style="Dark.TButton", command=self._on_murmur_evaluate_now
+        )
+        self.btn_murmur_now.pack(side="left", padx=(0, 8))
+        self.btn_murmur_confirm = ttk.Button(
+            row_mrm, text="", style="Accent.TButton", command=self._on_murmur_confirm
+        )
+        self.btn_murmur_confirm.pack(side="left", padx=(0, 8))
+        self.btn_murmur_correct = ttk.Button(
+            row_mrm, text="", style="Dark.TButton", command=self._on_murmur_correct
+        )
+        self.btn_murmur_correct.pack(side="left")
 
         # Voice & Avatar quick controls card
         c_act = self._make_card(self.tab_partner)
@@ -644,7 +838,7 @@ class ReverieNativePartnerApp:
         self.lbl_sec_quick_actions.pack(anchor="w")
 
         row_b = ttk.Frame(c_act, style="Card.TFrame")
-        row_b.pack(fill="x", pady=(6, 6))
+        row_b.pack(fill="x", pady=(6, 4))
         self.btn_demo_lipsync = ttk.Button(
             row_b, text="", style="Accent.TButton", command=self._on_demo_lipsync
         )
@@ -656,7 +850,26 @@ class ReverieNativePartnerApp:
         self.btn_stop_tts = ttk.Button(
             row_b, text="", style="Danger.TButton", command=self._on_stop_tts
         )
-        self.btn_stop_tts.pack(side="left")
+        self.btn_stop_tts.pack(side="left", padx=(0, 12))
+
+        self.var_tts_voice_enabled = tk.BooleanVar(value=self._init_tts_voice_enabled)
+        self.chk_tts_voice_enabled = ttk.Checkbutton(
+            row_b,
+            text="",
+            variable=self.var_tts_voice_enabled,
+            style="Card.TCheckbutton",
+            command=self._on_tts_prefs_toggle,
+        )
+        self.chk_tts_voice_enabled.pack(side="left", padx=(0, 10))
+        self.var_auto_mute_tts_in_game = tk.BooleanVar(value=self._init_auto_mute_tts_in_game)
+        self.chk_auto_mute_tts_in_game = ttk.Checkbutton(
+            row_b,
+            text="",
+            variable=self.var_auto_mute_tts_in_game,
+            style="Card.TCheckbutton",
+            command=self._on_tts_prefs_toggle,
+        )
+        self.chk_auto_mute_tts_in_game.pack(side="left")
 
         row_av = ttk.Frame(c_act, style="Card.TFrame")
         row_av.pack(fill="x", pady=(2, 2))
@@ -664,17 +877,37 @@ class ReverieNativePartnerApp:
         self.lbl_avatar_outfit.pack(side="left", padx=(0, 6))
         self.var_outfit = tk.StringVar(value="maid")
         self.cmb_outfit = ttk.Combobox(
-            row_av, textvariable=self.var_outfit, values=OUTFIT_CHOICES, state="readonly", width=13
+            row_av,
+            textvariable=self.var_outfit,
+            values=OUTFIT_CHOICES,
+            state="readonly",
+            width=12,
+            style="Dark.TCombobox",
         )
-        self.cmb_outfit.pack(side="left", padx=(0, 12))
+        self.cmb_outfit.pack(side="left", padx=(0, 10))
 
         self.lbl_avatar_emotion = ttk.Label(row_av, text="", style="Card.TLabel")
         self.lbl_avatar_emotion.pack(side="left", padx=(0, 6))
         self.var_emotion = tk.StringVar(value="cheerful")
         self.cmb_emotion = ttk.Combobox(
-            row_av, textvariable=self.var_emotion, values=EMOTION_CHOICES, state="readonly", width=12
+            row_av,
+            textvariable=self.var_emotion,
+            values=EMOTION_CHOICES,
+            state="readonly",
+            width=11,
+            style="Dark.TCombobox",
         )
-        self.cmb_emotion.pack(side="left", padx=(0, 12))
+        self.cmb_emotion.pack(side="left", padx=(0, 10))
+
+        self.var_headdress = tk.BooleanVar(value=True)
+        self.chk_avatar_headdress = ttk.Checkbutton(
+            row_av,
+            text="",
+            variable=self.var_headdress,
+            style="Card.TCheckbutton",
+            command=self._on_headdress_toggle,
+        )
+        self.chk_avatar_headdress.pack(side="left", padx=(0, 10))
 
         self.btn_avatar_apply = ttk.Button(
             row_av, text="", style="Dark.TButton", command=self._on_apply_avatar
@@ -683,6 +916,114 @@ class ReverieNativePartnerApp:
 
         self.lbl_avatar_status = ttk.Label(c_act, text="", style="CardMuted.TLabel")
         self.lbl_avatar_status.pack(anchor="w", pady=(5, 0))
+
+        # Phase 7: Multi-model avatar switcher & Win32 click-through desktop mascot overlay
+        ttk.Separator(c_act, orient="horizontal").pack(fill="x", pady=(7, 6))
+        self.lbl_sec_avatar_overlay = ttk.Label(c_act, text="", style="Section.TLabel")
+        self.lbl_sec_avatar_overlay.pack(anchor="w")
+
+        row_prof = ttk.Frame(c_act, style="Card.TFrame")
+        row_prof.pack(fill="x", pady=(5, 3))
+        self.lbl_avatar_profile = ttk.Label(row_prof, text="", style="Card.TLabel")
+        self.lbl_avatar_profile.pack(side="left", padx=(0, 6))
+        self.var_avatar_profile = tk.StringVar(value="")
+        self.cmb_avatar_profile = ttk.Combobox(
+            row_prof,
+            textvariable=self.var_avatar_profile,
+            values=(),
+            state="readonly",
+            width=24,
+            style="Dark.TCombobox",
+        )
+        self.cmb_avatar_profile.pack(side="left", padx=(0, 8))
+        self.cmb_avatar_profile.bind("<<ComboboxSelected>>", lambda _e: self._on_avatar_profile_selected())
+
+        self.btn_avatar_add_folder = ttk.Button(
+            row_prof, text="", style="Dark.TButton", command=self._on_add_avatar_folder
+        )
+        self.btn_avatar_add_folder.pack(side="left", padx=(0, 6))
+        self.btn_avatar_add_vrm = ttk.Button(
+            row_prof, text="", style="Dark.TButton", command=self._on_add_avatar_vrm
+        )
+        self.btn_avatar_add_vrm.pack(side="left")
+
+        row_rm = ttk.Frame(c_act, style="Card.TFrame")
+        row_rm.pack(fill="x", pady=(2, 3))
+        self.lbl_avatar_render_mode = ttk.Label(row_rm, text="", style="Card.TLabel")
+        self.lbl_avatar_render_mode.pack(side="left", padx=(0, 6))
+        self.var_render_mode = tk.StringVar(value="")
+        self.cmb_render_mode = ttk.Combobox(
+            row_rm,
+            textvariable=self.var_render_mode,
+            values=(),
+            state="readonly",
+            width=20,
+            style="Dark.TCombobox",
+        )
+        self.cmb_render_mode.pack(side="left", padx=(0, 10))
+        self.cmb_render_mode.bind("<<ComboboxSelected>>", lambda _e: self._on_render_mode_selected())
+
+        self.var_vrm_game_downgrade = tk.BooleanVar(value=True)
+        self.chk_vrm_game_downgrade = ttk.Checkbutton(
+            row_rm,
+            text="",
+            variable=self.var_vrm_game_downgrade,
+            style="Card.TCheckbutton",
+            command=self._on_vrm_game_downgrade_toggle,
+        )
+        self.chk_vrm_game_downgrade.pack(side="left")
+
+        row_ov = ttk.Frame(c_act, style="Card.TFrame")
+        row_ov.pack(fill="x", pady=(2, 2))
+        self.btn_overlay_toggle = ttk.Button(
+            row_ov, text="", style="Accent.TButton", command=self._on_overlay_toggle
+        )
+        self.btn_overlay_toggle.pack(side="left", padx=(0, 8))
+        self.btn_overlay_lock_toggle = ttk.Button(
+            row_ov, text="", style="Dark.TButton", command=self._on_overlay_lock_toggle
+        )
+        self.btn_overlay_lock_toggle.pack(side="left", padx=(0, 8))
+        self.lbl_overlay_lock_badge = tk.Label(
+            row_ov,
+            text="",
+            bg="#1E293B",
+            fg=PALETTE["muted"],
+            font=(self._font_family, 9, "bold"),
+            padx=8,
+            pady=2,
+        )
+        self.lbl_overlay_lock_badge.pack(side="left", padx=(0, 8))
+
+        row_ov2 = ttk.Frame(c_act, style="Card.TFrame")
+        row_ov2.pack(fill="x", pady=(2, 2))
+        self.lbl_overlay_scale = ttk.Label(row_ov2, text="", style="Card.TLabel")
+        self.lbl_overlay_scale.pack(side="left", padx=(0, 6))
+        self.var_overlay_scale = tk.StringVar(value="100%")
+        self.cmb_overlay_scale = ttk.Combobox(
+            row_ov2,
+            textvariable=self.var_overlay_scale,
+            values=OVERLAY_SCALE_CHOICES,
+            state="readonly",
+            width=7,
+            style="Dark.TCombobox",
+        )
+        self.cmb_overlay_scale.pack(side="left", padx=(0, 8))
+        self.cmb_overlay_scale.bind("<<ComboboxSelected>>", lambda _e: self._on_overlay_scale_selected())
+
+        self.btn_overlay_reset_pos = ttk.Button(
+            row_ov2, text="", style="Dark.TButton", command=self._on_overlay_reset_pos
+        )
+        self.btn_overlay_reset_pos.pack(side="left", padx=(0, 12))
+
+        self.var_overlay_hover_fade = tk.BooleanVar(value=True)
+        self.chk_overlay_hover_fade = ttk.Checkbutton(
+            row_ov2,
+            text="",
+            variable=self.var_overlay_hover_fade,
+            style="Card.TCheckbutton",
+            command=self._on_overlay_hover_fade_toggle,
+        )
+        self.chk_overlay_hover_fade.pack(side="left")
 
         # Quick Chat card
         outer_chat = tk.Frame(self.tab_partner, bg=PALETTE["border"], padx=1, pady=1)
@@ -785,13 +1126,140 @@ class ReverieNativePartnerApp:
         self.btn_add_log.pack(side="right")
 
     def _build_tab_memory(self) -> None:
-        # ModGovernor Vault Card
-        c_mod = self._make_card(self.tab_memory)
+        # Bottom feedback line (packed first so it is never clipped)
+        self.lbl_memory_feedback = ttk.Label(self.tab_memory, text="", style="Muted.TLabel")
+        self.lbl_memory_feedback.pack(side="bottom", anchor="w", pady=(2, 0))
+
+        # C: Drive Hard-Floor Budget Card
+        c_floor = self._make_card(self.tab_memory, padding=(10, 6), pady=4)
+        self.lbl_sec_disk_floor = ttk.Label(c_floor, text="", style="Section.TLabel")
+        self.lbl_sec_disk_floor.pack(anchor="w")
+
+        row_fm = ttk.Frame(c_floor, style="Card.TFrame")
+        row_fm.pack(fill="x", pady=(4, 2))
+        self.lbl_floor_badge = tk.Label(
+            row_fm,
+            text="",
+            bg=PALETTE["surface"],
+            fg=PALETTE["muted"],
+            font=(self._font_family, 9, "bold"),
+            padx=10,
+            pady=2,
+            relief="flat",
+        )
+        self.lbl_floor_badge.pack(side="right")
+        self.lbl_disk_floor_meter = ttk.Label(row_fm, text="", style="Card.TLabel")
+        self.lbl_disk_floor_meter.pack(side="left")
+
+        row_fc = ttk.Frame(c_floor, style="Card.TFrame")
+        row_fc.pack(fill="x", pady=(2, 0))
+        self.lbl_min_free_gb = ttk.Label(row_fc, text="", style="Card.TLabel")
+        self.lbl_min_free_gb.pack(side="left", padx=(0, 4))
+        self.var_min_free_gb = tk.StringVar(value="100.0")
+        self.ent_min_free_gb = ttk.Entry(row_fc, textvariable=self.var_min_free_gb, width=8, style="Dark.TEntry")
+        self.ent_min_free_gb.pack(side="left", padx=(0, 12))
+        self.lbl_vault_cap_mb = ttk.Label(row_fc, text="", style="Card.TLabel")
+        self.lbl_vault_cap_mb.pack(side="left", padx=(0, 4))
+        self.var_vault_cap_mb = tk.StringVar(value="2048")
+        self.ent_vault_cap_mb = ttk.Entry(row_fc, textvariable=self.var_vault_cap_mb, width=8, style="Dark.TEntry")
+        self.ent_vault_cap_mb.pack(side="left", padx=(0, 12))
+        self.btn_save_limits = ttk.Button(
+            row_fc, text="", style="Accent.TButton", command=self._on_save_disk_limits
+        )
+        self.btn_save_limits.pack(side="left")
+
+        # Read-Only Self-Study Folders Card
+        c_study = self._make_card(self.tab_memory, padding=(10, 6), pady=4)
+        self.lbl_sec_self_study = ttk.Label(c_study, text="", style="Section.TLabel")
+        self.lbl_sec_self_study.pack(anchor="w")
+        self.lbl_self_study_hint = ttk.Label(
+            c_study, text="", style="CardMuted.TLabel", wraplength=840, justify="left"
+        )
+        self.lbl_self_study_hint.pack(anchor="w", pady=(1, 2))
+
+        row_sc = ttk.Frame(c_study, style="Card.TFrame")
+        row_sc.pack(fill="x", pady=(4, 4))
+        self.var_auto_rom_study = tk.BooleanVar(value=False)
+        self.chk_auto_rom_study = ttk.Checkbutton(
+            row_sc,
+            text="",
+            variable=self.var_auto_rom_study,
+            style="Dark.TCheckbutton",
+            command=self._on_toggle_auto_rom_study,
+        )
+        self.chk_auto_rom_study.pack(side="left", padx=(0, 12))
+        self.btn_add_study_root = ttk.Button(
+            row_sc, text="", style="Accent.TButton", command=self._on_add_study_root
+        )
+        self.btn_add_study_root.pack(side="left", padx=(0, 6))
+        self.btn_add_ssh_root = ttk.Button(
+            row_sc, text="", style="Violet.TButton", command=self._on_open_ssh_dialog
+        )
+        self.btn_add_ssh_root.pack(side="left", padx=(0, 6))
+        self.btn_forget_root = ttk.Button(
+            row_sc, text="", style="Danger.TButton", command=self._on_forget_study_root
+        )
+        self.btn_forget_root.pack(side="left", padx=(0, 6))
+        self.btn_scan_now = ttk.Button(
+            row_sc, text="", style="Dark.TButton", command=self._on_scan_now
+        )
+        self.btn_scan_now.pack(side="left")
+
+        self.tree_study_roots = ttk.Treeview(
+            c_study, columns=("path", "slug", "files"), show="headings", height=3, style="Dark.Treeview"
+        )
+        self.tree_study_roots.column("path", width=520, anchor="w")
+        self.tree_study_roots.column("slug", width=170, anchor="w")
+        self.tree_study_roots.column("files", width=120, anchor="e")
+        self.tree_study_roots.pack(fill="x")
+        self.lbl_scan_summary = ttk.Label(c_study, text="", style="CardMuted.TLabel")
+        self.lbl_scan_summary.pack(anchor="w", pady=(3, 0))
+        self.lbl_taxonomy_breakdown = ttk.Label(c_study, text="", style="CardMuted.TLabel")
+        self.lbl_taxonomy_breakdown.pack(anchor="w", pady=(2, 0))
+
+        # Lower Sub-Notebook: Preferences | Managed .aimod Vault | Glossary
+        self.mem_sub_nb = ttk.Notebook(self.tab_memory, style="Dark.TNotebook")
+        self.mem_sub_nb.pack(fill="both", expand=True)
+        self.subtab_prefs = ttk.Frame(self.mem_sub_nb, style="Card.TFrame", padding=(10, 6))
+        self.subtab_mods = ttk.Frame(self.mem_sub_nb, style="Card.TFrame", padding=(10, 6))
+        self.subtab_glossary = ttk.Frame(self.mem_sub_nb, style="Card.TFrame", padding=(10, 6))
+        self.mem_sub_nb.add(self.subtab_prefs, text="")
+        self.mem_sub_nb.add(self.subtab_mods, text="")
+        self.mem_sub_nb.add(self.subtab_glossary, text="")
+
+        # Sub-tab 0: Learned Preferences
+        self.lbl_sec_preferences = ttk.Label(self.subtab_prefs, text="", style="Section.TLabel")
+        self.lbl_sec_preferences.pack(anchor="w")
+        self.tree_preferences = ttk.Treeview(
+            self.subtab_prefs,
+            columns=("key", "cat", "val", "pin"),
+            show="headings",
+            height=4,
+            style="Dark.Treeview",
+        )
+        self.tree_preferences.column("key", width=190, anchor="w")
+        self.tree_preferences.column("cat", width=120, anchor="w")
+        self.tree_preferences.column("val", width=420, anchor="w")
+        self.tree_preferences.column("pin", width=70, anchor="center")
+        self.tree_preferences.pack(fill="x", pady=(4, 4))
+        row_pb = ttk.Frame(self.subtab_prefs, style="Card.TFrame")
+        row_pb.pack(fill="x")
+        self.btn_forget_pref = ttk.Button(
+            row_pb, text="", style="Danger.TButton", command=self._on_forget_preference
+        )
+        self.btn_forget_pref.pack(side="left", padx=(0, 8))
+        self.btn_prefs_refresh = ttk.Button(
+            row_pb, text="", style="Dark.TButton", command=self._refresh_memory_and_glossary
+        )
+        self.btn_prefs_refresh.pack(side="left")
+
+        # Sub-tab 1: Managed .aimod Vault
+        c_mod = self.subtab_mods
         self.lbl_sec_mods = ttk.Label(c_mod, text="", style="Section.TLabel")
         self.lbl_sec_mods.pack(anchor="w")
 
         self.tree_mods = ttk.Treeview(
-            c_mod, columns=("mod_id", "tier", "dist", "size"), show="headings", height=6, style="Dark.Treeview"
+            c_mod, columns=("mod_id", "tier", "dist", "size"), show="headings", height=4, style="Dark.Treeview"
         )
         self.tree_mods.column("mod_id", width=260, anchor="w")
         self.tree_mods.column("tier", width=130, anchor="w")
@@ -813,11 +1281,8 @@ class ReverieNativePartnerApp:
         self.lbl_vault_info = ttk.Label(c_mod, text="", style="CardMuted.TLabel")
         self.lbl_vault_info.pack(anchor="w", pady=(6, 0))
 
-        # Glossary Quick Add Card
-        outer_gl = tk.Frame(self.tab_memory, bg=PALETTE["border"], padx=1, pady=1)
-        outer_gl.pack(fill="both", expand=True)
-        c_gl = ttk.Frame(outer_gl, style="Card.TFrame", padding=(12, 10))
-        c_gl.pack(fill="both", expand=True)
+        # Sub-tab 2: Dynamic Glossary
+        c_gl = self.subtab_glossary
 
         self.lbl_sec_glossary = ttk.Label(c_gl, text="", style="Section.TLabel")
         self.lbl_sec_glossary.pack(anchor="w")
@@ -843,17 +1308,50 @@ class ReverieNativePartnerApp:
         self.btn_gl_add.pack(side="left")
 
         self.tree_glossary = ttk.Treeview(
-            c_gl, columns=("src", "tgt", "scope"), show="headings", height=5, style="Dark.Treeview"
+            c_gl, columns=("src", "tgt", "scope"), show="headings", height=4, style="Dark.Treeview"
         )
         self.tree_glossary.column("src", width=260, anchor="w")
         self.tree_glossary.column("tgt", width=280, anchor="w")
         self.tree_glossary.column("scope", width=130, anchor="center")
         self.tree_glossary.pack(fill="both", expand=True)
 
-        self.lbl_memory_feedback = ttk.Label(c_gl, text="", style="CardMuted.TLabel")
-        self.lbl_memory_feedback.pack(anchor="w", pady=(4, 0))
-
     def _build_tab_privacy(self) -> None:
+        # Home LAN Multi-PC Mesh Card (pc-monitor :8090 + Satellite)
+        c_mesh = self._make_card(self.tab_privacy, padding=(12, 8), pady=6)
+        row_mh = ttk.Frame(c_mesh, style="Card.TFrame")
+        row_mh.pack(fill="x")
+        self.lbl_sec_mesh = ttk.Label(row_mh, text="", style="Section.TLabel")
+        self.lbl_sec_mesh.pack(side="left")
+        self.btn_mesh_refresh = ttk.Button(
+            row_mh, text="", style="Dark.TButton", command=self._refresh_mesh
+        )
+        self.btn_mesh_refresh.pack(side="right")
+        self.lbl_mesh_hub_status = tk.Label(
+            row_mh,
+            text="",
+            bg="#1E293B",
+            fg=PALETTE["muted"],
+            font=(self._font_family, 9, "bold"),
+            padx=8,
+            pady=2,
+            relief="flat",
+        )
+        self.lbl_mesh_hub_status.pack(side="right", padx=(0, 10))
+
+        self.tree_mesh_nodes = ttk.Treeview(
+            c_mesh,
+            columns=("node", "state", "load", "disk", "activity"),
+            show="headings",
+            height=4,
+            style="Dark.Treeview",
+        )
+        self.tree_mesh_nodes.column("node", width=110, anchor="w")
+        self.tree_mesh_nodes.column("state", width=95, anchor="center")
+        self.tree_mesh_nodes.column("load", width=165, anchor="center")
+        self.tree_mesh_nodes.column("disk", width=105, anchor="e")
+        self.tree_mesh_nodes.column("activity", width=330, anchor="w")
+        self.tree_mesh_nodes.pack(fill="x", pady=(6, 0))
+
         # Privacy & TTL Unlock Card
         c_priv = self._make_card(self.tab_privacy)
         self.lbl_sec_privacy = ttk.Label(c_priv, text="", style="Section.TLabel")
@@ -865,7 +1363,12 @@ class ReverieNativePartnerApp:
         self.lbl_unlock_scope.pack(side="left", padx=(0, 6))
         self.var_unlock_scope = tk.StringVar(value="password_managers")
         self.cmb_unlock_scope = ttk.Combobox(
-            row_u, textvariable=self.var_unlock_scope, values=PRIVACY_SCOPES, state="readonly", width=20
+            row_u,
+            textvariable=self.var_unlock_scope,
+            values=PRIVACY_SCOPES,
+            state="readonly",
+            width=20,
+            style="Dark.TCombobox",
         )
         self.cmb_unlock_scope.pack(side="left", padx=(0, 10))
 
@@ -908,12 +1411,19 @@ class ReverieNativePartnerApp:
 
     def set_language(self, lang: str, *, persist: bool = True, broadcast_server: bool = True) -> float:
         """Switch UI language live across all widgets and return elapsed ms."""
-        t0 = time.perf_counter()
-        self.lang = normalize_lang(lang)
-        self.apply_language()
-        self._render_header_and_banner()
-        self._render_status_details()
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.disable()
+        try:
+            t0 = time.perf_counter()
+            self.lang = normalize_lang(lang)
+            self.apply_language()
+            self._render_header_and_banner()
+            self._render_status_details()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         self._last_lang_switch_ms = elapsed_ms
 
         if persist:
@@ -937,85 +1447,155 @@ class ReverieNativePartnerApp:
 
     def apply_language(self) -> None:
         lang = self.lang
-        self.root.title(t("app_title", lang))
-        self.lbl_brand.configure(text=t("brand_title", lang))
-        self.lbl_subtitle.configure(text=t("brand_subtitle", lang))
-        self.btn_open_avatar.configure(text=t("btn_open_avatar", lang))
-        self.btn_lang_toggle.configure(text=t("lang_toggle_btn", lang))
-        self.btn_start_daemon.configure(text=t("btn_start_daemon", lang))
-        self.lbl_footer_note.configure(text=t("footer_tray_note", lang))
-        self.lbl_footer_port.configure(text=t("footer_port_info", lang, url=self.base_url))
+        s_map = _i18n.STRINGS.get(lang, _i18n.STRINGS["en"])
+        tk_call = self.root.tk.call
+        self.root.title(s_map.get("app_title", "Reverie"))
+
+        # Direct Tcl configure -text bypasses Misc._configure/_cnfmerge dict allocation (~18 ms faster)
+        for widget, key in (
+            (self.lbl_brand, "brand_title"),
+            (self.lbl_subtitle, "brand_subtitle"),
+            (self.btn_open_avatar, "btn_open_avatar"),
+            (self.btn_lang_toggle, "lang_toggle_btn"),
+            (self.btn_start_daemon, "btn_start_daemon"),
+            (self.lbl_footer_note, "footer_tray_note"),
+            # Tab 1
+            (self.lbl_sec_presence, "sec_presence"),
+            (self.rb_adaptive, "mode_adaptive"),
+            (self.rb_companion, "mode_companion"),
+            (self.rb_silent, "mode_silent"),
+            (self.rb_rom_study, "mode_rom_study"),
+            (self.rb_murmur_study, "mode_murmur"),
+            (self.lbl_sec_murmur, "murmur_section_title"),
+            (self.btn_murmur_now, "btn_murmur_now"),
+            (self.btn_murmur_confirm, "btn_murmur_confirm"),
+            (self.btn_murmur_correct, "btn_murmur_correct"),
+            (self.lbl_sec_quick_actions, "sec_quick_actions"),
+            (self.btn_demo_lipsync, "btn_demo_lipsync"),
+            (self.btn_screen_ask, "btn_screen_ask"),
+            (self.btn_stop_tts, "btn_stop_tts"),
+            (self.chk_tts_voice_enabled, "chk_tts_voice_enabled"),
+            (self.chk_auto_mute_tts_in_game, "chk_auto_mute_tts_in_game"),
+            (self.lbl_avatar_outfit, "lbl_avatar_outfit"),
+            (self.lbl_avatar_emotion, "lbl_avatar_emotion"),
+            (self.chk_avatar_headdress, "chk_avatar_headdress"),
+            (self.btn_avatar_apply, "btn_avatar_apply"),
+            (self.lbl_sec_avatar_overlay, "sec_avatar_overlay"),
+            (self.lbl_avatar_profile, "lbl_avatar_profile"),
+            (self.btn_avatar_add_folder, "btn_avatar_add_folder"),
+            (self.btn_avatar_add_vrm, "btn_avatar_add_vrm"),
+            (self.lbl_avatar_render_mode, "lbl_avatar_render_mode"),
+            (self.chk_vrm_game_downgrade, "chk_vrm_game_downgrade"),
+            (self.btn_overlay_toggle, "btn_overlay_toggle"),
+            (self.btn_overlay_lock_toggle, "btn_overlay_lock_toggle"),
+            (self.lbl_overlay_scale, "lbl_overlay_scale"),
+            (self.btn_overlay_reset_pos, "btn_overlay_reset_pos"),
+            (self.chk_overlay_hover_fade, "chk_overlay_hover_fade"),
+            (self.lbl_sec_chat, "sec_quick_chat"),
+            (self.btn_send_chat, "btn_send"),
+            # Tab 2
+            (self.lbl_sec_jobs, "sec_jobs"),
+            (self.lbl_job_query, "lbl_job_query"),
+            (self.btn_job_enqueue, "btn_job_enqueue"),
+            (self.btn_job_cancel, "btn_job_cancel"),
+            (self.btn_jobs_refresh, "btn_refresh"),
+            (self.lbl_sec_agency, "sec_agency"),
+            (self.btn_act_approve, "btn_act_approve"),
+            (self.btn_act_rollback, "btn_act_rollback"),
+            (self.lbl_sec_log_watcher, "sec_log_watcher"),
+            (self.btn_add_log, "btn_add_log"),
+            # Tab 3
+            (self.lbl_sec_mods, "sec_mods"),
+            (self.btn_mod_trash, "btn_mod_trash"),
+            (self.btn_mod_restore, "btn_mod_restore"),
+            (self.btn_sleep_run, "btn_sleep_run"),
+            (self.btn_mods_refresh, "btn_refresh"),
+            (self.lbl_sec_glossary, "sec_glossary"),
+            (self.lbl_gl_src, "lbl_gl_src"),
+            (self.lbl_gl_tgt, "lbl_gl_tgt"),
+            (self.lbl_gl_scope, "lbl_gl_scope"),
+            (self.btn_gl_add, "btn_gl_add"),
+            (self.lbl_sec_disk_floor, "sec_disk_floor"),
+            (self.lbl_min_free_gb, "lbl_min_free_gb"),
+            (self.lbl_vault_cap_mb, "lbl_vault_cap_mb"),
+            (self.btn_save_limits, "btn_save_limits"),
+            (self.lbl_sec_self_study, "sec_self_study"),
+            (self.lbl_self_study_hint, "lbl_self_study_hint"),
+            (self.chk_auto_rom_study, "chk_auto_rom_study"),
+            (self.btn_add_study_root, "btn_add_study_root"),
+            (self.btn_add_ssh_root, "btn_add_ssh_root"),
+            (self.btn_forget_root, "btn_forget_root"),
+            (self.btn_scan_now, "btn_scan_now"),
+            (self.lbl_sec_preferences, "sec_preferences"),
+            (self.btn_forget_pref, "btn_forget_pref"),
+            (self.btn_prefs_refresh, "btn_refresh"),
+            # Tab 4
+            (self.lbl_sec_mesh, "sec_mesh"),
+            (self.btn_mesh_refresh, "btn_mesh_refresh"),
+            (self.lbl_sec_privacy, "sec_privacy"),
+            (self.lbl_unlock_scope, "lbl_unlock_scope"),
+            (self.btn_unlock_15m, "btn_unlock_15m"),
+            (self.btn_unlock_60m, "btn_unlock_60m"),
+            (self.btn_revoke_unlocks, "btn_revoke_unlocks"),
+            (self.lbl_sec_diag, "sec_diag"),
+            (self.btn_open_hud, "btn_open_hud"),
+        ):
+            tk_call(widget._w, "configure", "-text", s_map.get(key, key))
+
+        tk_call(self.lbl_footer_port._w, "configure", "-text", t("footer_port_info", lang, url=self.base_url))
 
         # Notebook tabs
-        self.notebook.tab(0, text=t("tab_partner", lang))
-        self.notebook.tab(1, text=t("tab_jobs", lang))
-        self.notebook.tab(2, text=t("tab_memory", lang))
-        self.notebook.tab(3, text=t("tab_privacy", lang))
+        nb_w = self.notebook._w
+        for idx, key in enumerate(("tab_partner", "tab_jobs", "tab_memory", "tab_privacy")):
+            tk_call(nb_w, "tab", idx, "-text", s_map.get(key, key))
 
-        # Tab 1
-        self.lbl_sec_presence.configure(text=t("sec_presence", lang))
-        self.rb_adaptive.configure(text=t("mode_adaptive", lang))
-        self.rb_companion.configure(text=t("mode_companion", lang))
-        self.rb_silent.configure(text=t("mode_silent", lang))
-        self.lbl_sec_quick_actions.configure(text=t("sec_quick_actions", lang))
-        self.btn_demo_lipsync.configure(text=t("btn_demo_lipsync", lang))
-        self.btn_screen_ask.configure(text=t("btn_screen_ask", lang))
-        self.btn_stop_tts.configure(text=t("btn_stop_tts", lang))
-        self.lbl_avatar_outfit.configure(text=t("lbl_avatar_outfit", lang))
-        self.lbl_avatar_emotion.configure(text=t("lbl_avatar_emotion", lang))
-        self.btn_avatar_apply.configure(text=t("btn_avatar_apply", lang))
-        self.lbl_sec_chat.configure(text=t("sec_quick_chat", lang))
-        self.btn_send_chat.configure(text=t("btn_send", lang))
+        # Treeview headings
+        for tree, col, key in (
+            (self.tree_jobs, "id", "col_job_id"),
+            (self.tree_jobs, "kind", "col_job_kind"),
+            (self.tree_jobs, "state", "col_job_state"),
+            (self.tree_jobs, "summary", "col_job_summary"),
+            (self.tree_actions, "id", "col_act_id"),
+            (self.tree_actions, "kind", "col_act_kind"),
+            (self.tree_actions, "status", "col_act_status"),
+            (self.tree_actions, "summary", "col_act_summary"),
+            (self.tree_mods, "mod_id", "col_mod_id"),
+            (self.tree_mods, "tier", "col_mod_tier"),
+            (self.tree_mods, "dist", "col_mod_dist"),
+            (self.tree_mods, "size", "col_mod_size"),
+            (self.tree_glossary, "src", "col_gl_src"),
+            (self.tree_glossary, "tgt", "col_gl_tgt"),
+            (self.tree_glossary, "scope", "col_gl_scope"),
+            (self.tree_study_roots, "path", "col_root_path"),
+            (self.tree_study_roots, "slug", "col_root_slug"),
+            (self.tree_study_roots, "files", "col_root_files"),
+            (self.tree_preferences, "key", "col_pref_key"),
+            (self.tree_preferences, "cat", "col_pref_cat"),
+            (self.tree_preferences, "val", "col_pref_val"),
+            (self.tree_preferences, "pin", "col_pref_pin"),
+            (self.tree_mesh_nodes, "node", "col_mesh_node"),
+            (self.tree_mesh_nodes, "state", "col_mesh_state"),
+            (self.tree_mesh_nodes, "load", "col_mesh_load"),
+            (self.tree_mesh_nodes, "disk", "col_mesh_disk"),
+            (self.tree_mesh_nodes, "activity", "col_mesh_activity"),
+        ):
+            tk_call(tree._w, "heading", col, "-text", s_map.get(key, key))
+
+        sub_w = self.mem_sub_nb._w
+        sub_titles = MEM_SUBTAB_TITLES.get(lang, MEM_SUBTAB_TITLES["en"])
+        for idx, title in enumerate(sub_titles):
+            tk_call(sub_w, "tab", idx, "-text", title)
+
+        self._render_latest_murmur()
+        self._sync_render_mode_choices()
+        self._render_overlay_badge()
         if not self.txt_chat.get("1.0", "end").strip():
             self._append_chat_line(t("chat_welcome", lang))
-
-        # Tab 2
-        self.lbl_sec_jobs.configure(text=t("sec_jobs", lang))
-        self.lbl_job_query.configure(text=t("lbl_job_query", lang))
-        self.btn_job_enqueue.configure(text=t("btn_job_enqueue", lang))
-        self.btn_job_cancel.configure(text=t("btn_job_cancel", lang))
-        self.btn_jobs_refresh.configure(text=t("btn_refresh", lang))
-        self.tree_jobs.heading("id", text=t("col_job_id", lang))
-        self.tree_jobs.heading("kind", text=t("col_job_kind", lang))
-        self.tree_jobs.heading("state", text=t("col_job_state", lang))
-        self.tree_jobs.heading("summary", text=t("col_job_summary", lang))
-        self.lbl_sec_agency.configure(text=t("sec_agency", lang))
-        self.tree_actions.heading("id", text=t("col_act_id", lang))
-        self.tree_actions.heading("kind", text=t("col_act_kind", lang))
-        self.tree_actions.heading("status", text=t("col_act_status", lang))
-        self.tree_actions.heading("summary", text=t("col_act_summary", lang))
-        self.btn_act_approve.configure(text=t("btn_act_approve", lang))
-        self.btn_act_rollback.configure(text=t("btn_act_rollback", lang))
-        self.lbl_sec_log_watcher.configure(text=t("sec_log_watcher", lang))
-        self.btn_add_log.configure(text=t("btn_add_log", lang))
-
-        # Tab 3
-        self.lbl_sec_mods.configure(text=t("sec_mods", lang))
-        self.tree_mods.heading("mod_id", text=t("col_mod_id", lang))
-        self.tree_mods.heading("tier", text=t("col_mod_tier", lang))
-        self.tree_mods.heading("dist", text=t("col_mod_dist", lang))
-        self.tree_mods.heading("size", text=t("col_mod_size", lang))
-        self.btn_mod_trash.configure(text=t("btn_mod_trash", lang))
-        self.btn_mod_restore.configure(text=t("btn_mod_restore", lang))
-        self.btn_sleep_run.configure(text=t("btn_sleep_run", lang))
-        self.btn_mods_refresh.configure(text=t("btn_refresh", lang))
-        self.lbl_sec_glossary.configure(text=t("sec_glossary", lang))
-        self.lbl_gl_src.configure(text=t("lbl_gl_src", lang))
-        self.lbl_gl_tgt.configure(text=t("lbl_gl_tgt", lang))
-        self.lbl_gl_scope.configure(text=t("lbl_gl_scope", lang))
-        self.btn_gl_add.configure(text=t("btn_gl_add", lang))
-        self.tree_glossary.heading("src", text=t("col_gl_src", lang))
-        self.tree_glossary.heading("tgt", text=t("col_gl_tgt", lang))
-        self.tree_glossary.heading("scope", text=t("col_gl_scope", lang))
-
-        # Tab 4
-        self.lbl_sec_privacy.configure(text=t("sec_privacy", lang))
-        self.lbl_unlock_scope.configure(text=t("lbl_unlock_scope", lang))
-        self.btn_unlock_15m.configure(text=t("btn_unlock_15m", lang))
-        self.btn_unlock_60m.configure(text=t("btn_unlock_60m", lang))
-        self.btn_revoke_unlocks.configure(text=t("btn_revoke_unlocks", lang))
-        self.lbl_sec_diag.configure(text=t("sec_diag", lang))
-        self.btn_open_hud.configure(text=t("btn_open_hud", lang))
+        self._render_scan_summary()
+        self._render_taxonomy_breakdown()
+        if not self._last_status:
+            self._render_disk_floor()
+        self._render_mesh_hub_badge()
 
     # ------------------------------------------------------------------
     # Background Polling, SSE Listener & Queue Drain
@@ -1059,6 +1639,8 @@ class ReverieNativePartnerApp:
                 req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
                 with opener.open(req, timeout=15.0) as resp:
                     self._sse_resp = resp
+                    raw_stream = getattr(getattr(resp, "fp", None), "raw", None)
+                    self._sse_sock = getattr(raw_stream, "_sock", None)
                     ev_name = "message"
                     data_lines: list[str] = []
                     while not self._stop_event.is_set():
@@ -1074,8 +1656,26 @@ class ReverieNativePartnerApp:
                                 except Exception:
                                     parsed = {}
                                 nm = str(parsed.get("event_type") or parsed.get("type") or ev_name)
-                                if nm == "ui_prefs_updated" and isinstance(parsed.get("lang"), str):
-                                    self._ui_queue.put(("remote_lang", parsed["lang"]))
+                                if nm == "ui_prefs_updated":
+                                    if isinstance(parsed.get("lang"), str):
+                                        self._ui_queue.put(("remote_lang", parsed["lang"]))
+                                    if isinstance(parsed.get("tts_voice_enabled"), bool) or isinstance(
+                                        parsed.get("auto_mute_tts_in_game"), bool
+                                    ):
+                                        self._ui_queue.put(("remote_ui_prefs", parsed))
+                                elif nm == "self_study_updated":
+                                    self._ui_queue.put(("refresh_memory", None))
+                                elif nm == "mesh_updated":
+                                    self._ui_queue.put(("refresh_mesh", None))
+                                elif nm == "ambient_murmur":
+                                    self._ui_queue.put(("ambient_murmur", parsed))
+                                elif nm == "murmur_feedback_recorded":
+                                    self._ui_queue.put(("refresh_memory", None))
+                                elif nm in ("avatar_config_updated", "avatar_state_change"):
+                                    self._ui_queue.put(("avatar_state", parsed))
+                                    self._ui_queue.put(("refresh_avatar_catalog", None))
+                                elif nm == "overlay_state_updated":
+                                    self._ui_queue.put(("overlay_state", parsed))
                             ev_name = "message"
                             data_lines = []
                         elif line.startswith("event:"):
@@ -1085,6 +1685,7 @@ class ReverieNativePartnerApp:
             except Exception:
                 pass
             finally:
+                self._sse_sock = None
                 self._sse_resp = None
             self._stop_event.wait(1.5)
 
@@ -1105,6 +1706,25 @@ class ReverieNativePartnerApp:
                     norm = normalize_lang(str(payload))
                     if norm != self.lang:
                         self.set_language(norm, persist=False, broadcast_server=False)
+                elif kind == "remote_ui_prefs":
+                    if isinstance(payload, dict):
+                        self._apply_ui_prefs_sync(payload)
+                elif kind == "refresh_memory":
+                    self._refresh_memory_and_glossary()
+                elif kind == "refresh_mesh":
+                    self._refresh_mesh()
+                elif kind == "ambient_murmur":
+                    if isinstance(payload, dict):
+                        self._latest_murmur = dict(payload)
+                        self._render_latest_murmur()
+                elif kind == "avatar_state":
+                    if isinstance(payload, dict):
+                        self._apply_avatar_state_sync(payload)
+                elif kind == "refresh_avatar_catalog":
+                    self._refresh_avatar_catalog()
+                elif kind == "overlay_state":
+                    if isinstance(payload, dict):
+                        self._apply_overlay_state(payload)
                 elif kind == "callback":
                     fn, res, err = payload
                     try:
@@ -1131,12 +1751,14 @@ class ReverieNativePartnerApp:
         else:
             self._boot_elapsed_s = time.perf_counter() - self._started_mono
 
-        # Cross-sync language if changed externally
+        # Cross-sync language & TTS preferences if changed externally
         remote_prefs = data.get("ui_prefs")
-        if isinstance(remote_prefs, dict) and isinstance(remote_prefs.get("lang"), str):
-            r_lang = normalize_lang(remote_prefs["lang"])
-            if r_lang != self.lang and self._initial_data_loaded:
-                self.set_language(r_lang, persist=False, broadcast_server=False)
+        if isinstance(remote_prefs, dict):
+            if isinstance(remote_prefs.get("lang"), str):
+                r_lang = normalize_lang(remote_prefs["lang"])
+                if r_lang != self.lang and self._initial_data_loaded:
+                    self.set_language(r_lang, persist=False, broadcast_server=False)
+            self._apply_ui_prefs_sync(remote_prefs)
 
         self._render_header_and_banner()
         self._render_status_details()
@@ -1145,6 +1767,9 @@ class ReverieNativePartnerApp:
             self._initial_data_loaded = True
             self._refresh_jobs_and_agency()
             self._refresh_memory_and_glossary()
+            self._refresh_mesh()
+            self._refresh_avatar_catalog()
+            self._refresh_overlay_status()
 
     def _render_header_and_banner(self) -> None:
         lang = self.lang
@@ -1242,7 +1867,13 @@ class ReverieNativePartnerApp:
         pm = str(policy.get("presence_mode") or "adaptive_learned")
         self._updating_vars = True
         try:
-            if pm in ("adaptive_learned", "companion_chat", "strict_silence"):
+            if pm in (
+                "adaptive_learned",
+                "companion_chat",
+                "strict_silence",
+                "silent_observer_rom",
+                "murmur_observer",
+            ):
                 self.var_presence.set(pm)
         finally:
             self._updating_vars = False
@@ -1258,6 +1889,12 @@ class ReverieNativePartnerApp:
         )
 
         av = data.get("avatar") if isinstance(data.get("avatar"), dict) else {}
+        if "headdress" in av:
+            self._updating_vars = True
+            try:
+                self.var_headdress.set(bool(av["headdress"]))
+            finally:
+                self._updating_vars = False
         power_txt = t("val_on", lang) if av.get("power_saver_active") else t("val_off", lang)
         self.lbl_avatar_status.configure(
             text=t(
@@ -1297,6 +1934,7 @@ class ReverieNativePartnerApp:
         )
 
         tele = data.get("telemetry") if isinstance(data.get("telemetry"), dict) else {}
+        self._render_disk_floor(tele)
         ram_mb = tele.get("process_private_mb", tele.get("process_rss_mb", "--"))
         self.lbl_diag_ram.configure(
             text=t("lbl_diag_ram", lang, ram_mb=ram_mb, brain=self._brain_state)
@@ -1344,6 +1982,111 @@ class ReverieNativePartnerApp:
             lambda res, err: self._set_feedback(self.lbl_partner_feedback, res, err),
         )
 
+    def _render_latest_murmur(self) -> None:
+        m = self._latest_murmur
+        if not isinstance(m, dict) or not str(m.get("murmur_text") or "").strip():
+            self.lbl_murmur_latest.configure(text=t("lbl_murmur_empty", self.lang))
+            return
+        ts = _as_float(m.get("created_at"), 0.0) or 0.0
+        hhmm = time.strftime("%H:%M", time.localtime(ts)) if ts > 0.0 else "--:--"
+        pc = str(m.get("pc_label") or m.get("pc_target") or "notebook")
+        txt = str(m.get("murmur_text") or "").strip()
+        self.lbl_murmur_latest.configure(text=f"[{hhmm} · {pc}] {txt}")
+
+    def _on_murmur_evaluate_now(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                self.lbl_partner_feedback.configure(text=t("msg_offline_err", self.lang))
+                return
+            code, body = res
+            if code == 200 and isinstance(body, dict) and isinstance(body.get("murmur"), dict):
+                self._latest_murmur = dict(body["murmur"])
+                self._render_latest_murmur()
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/murmurs/evaluate_once",
+                method="POST",
+                payload={"force": True, "refresh_mesh": False},
+            ),
+            _done,
+        )
+
+    def _on_murmur_confirm(self) -> None:
+        mid = str((self._latest_murmur or {}).get("murmur_id") or "")
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200:
+                self._refresh_memory_and_glossary()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/murmurs/feedback",
+                method="POST",
+                payload={"murmur_id": mid or None, "verdict": "confirm"},
+            ),
+            _done,
+        )
+
+    def _on_murmur_correct(self) -> None:
+        if self._closed:
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title(t("dlg_murmur_correct_title", self.lang))
+        dlg.configure(bg=PALETTE["surface"])
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=t("lbl_murmur_correct_prompt", self.lang), style="Card.TLabel").pack(
+            anchor="w", pady=(0, 6)
+        )
+        var_corr = tk.StringVar(value="")
+        ent = ttk.Entry(frm, textvariable=var_corr, width=48, style="Dark.TEntry")
+        ent.pack(fill="x", pady=(0, 10))
+        ent.focus_set()
+
+        def _submit() -> None:
+            val = var_corr.get().strip()
+            if not val:
+                return
+            mid = str((self._latest_murmur or {}).get("murmur_id") or "")
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+            def _done(res: Any, err: Exception | None) -> None:
+                self._set_feedback(self.lbl_partner_feedback, res, err)
+                if err is None and res and res[0] == 200:
+                    self._refresh_memory_and_glossary()
+
+            self._run_async(
+                lambda: self.http.request_json(
+                    "/v1/murmurs/feedback",
+                    method="POST",
+                    payload={
+                        "murmur_id": mid or None,
+                        "verdict": "correct",
+                        "corrected_activity": val,
+                    },
+                ),
+                _done,
+            )
+
+        btn_row = ttk.Frame(frm, style="Card.TFrame")
+        btn_row.pack(fill="x")
+        ttk.Button(
+            btn_row, text=t("btn_murmur_save", self.lang), style="Accent.TButton", command=_submit
+        ).pack(side="right")
+        ttk.Button(
+            btn_row,
+            text=t("btn_cancel", self.lang),
+            style="Dark.TButton",
+            command=lambda: dlg.destroy() if dlg.winfo_exists() else None,
+        ).pack(side="right", padx=(0, 8))
+        ent.bind("<Return>", lambda _ev: _submit())
+
     def _on_send_chat(self) -> None:
         text = self.var_chat_input.get().strip()
         if not text:
@@ -1366,7 +2109,7 @@ class ReverieNativePartnerApp:
             lambda: self.http.request_json(
                 "/v1/chat",
                 method="POST",
-                payload={"text": text, "play_audio": False, "demo_lip_sync": True},
+                payload={"text": text, "demo_lip_sync": True},
                 timeout_sec=30.0,
             ),
             _done,
@@ -1396,15 +2139,382 @@ class ReverieNativePartnerApp:
 
     def _on_stop_tts(self) -> None:
         self._run_async(
-            lambda: self.http.request_json("/v1/sensory/stop_tts", method="POST", payload={"record_barge_in": True}),
+            lambda: self.http.request_json("/v1/voice/stop", method="POST", payload={"record_barge_in": True}),
             lambda res, err: self._set_feedback(self.lbl_partner_feedback, res, err),
+        )
+
+    def _apply_ui_prefs_sync(self, prefs: dict[str, Any]) -> None:
+        if not isinstance(prefs, dict):
+            return
+        self._updating_vars = True
+        try:
+            if isinstance(prefs.get("tts_voice_enabled"), bool):
+                self.var_tts_voice_enabled.set(bool(prefs["tts_voice_enabled"]))
+            if isinstance(prefs.get("auto_mute_tts_in_game"), bool):
+                self.var_auto_mute_tts_in_game.set(bool(prefs["auto_mute_tts_in_game"]))
+        finally:
+            self._updating_vars = False
+
+    def _on_tts_prefs_toggle(self) -> None:
+        if self._updating_vars:
+            return
+        tts_en = bool(self.var_tts_voice_enabled.get())
+        auto_mute = bool(self.var_auto_mute_tts_in_game.get())
+        try:
+            save_ui_prefs(
+                self.runtime_dir,
+                {"tts_voice_enabled": tts_en, "auto_mute_tts_in_game": auto_mute},
+            )
+        except Exception:
+            pass
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/ui/prefs",
+                method="POST",
+                payload={"tts_voice_enabled": tts_en, "auto_mute_tts_in_game": auto_mute},
+                timeout_sec=2.0,
+            ),
+            lambda res, err: self._set_feedback(self.lbl_partner_feedback, res, err),
+        )
+
+    def _apply_avatar_state_sync(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        cfg = state.get("config") if isinstance(state.get("config"), dict) else state
+        self._updating_vars = True
+        try:
+            outfit = cfg.get("outfit")
+            if isinstance(outfit, str) and outfit in OUTFIT_CHOICES:
+                self.var_outfit.set(outfit)
+            if "headdress" in cfg:
+                self.var_headdress.set(bool(cfg["headdress"]))
+        finally:
+            self._updating_vars = False
+
+    def _on_headdress_toggle(self) -> None:
+        if self._updating_vars:
+            return
+        val = bool(self.var_headdress.get())
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                self._apply_avatar_state_sync(res[1])
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/avatar/config", method="POST", payload={"headdress": val}),
+            _done,
         )
 
     def _on_apply_avatar(self) -> None:
         outfit = self.var_outfit.get() or "maid"
+        headdress = bool(self.var_headdress.get())
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                self._apply_avatar_state_sync(res[1])
+
         self._run_async(
-            lambda: self.http.request_json("/v1/avatar/config", method="POST", payload={"outfit": outfit}),
+            lambda: self.http.request_json(
+                "/v1/avatar/config",
+                method="POST",
+                payload={"outfit": outfit, "headdress": headdress},
+            ),
+            _done,
+        )
+
+    def _sync_render_mode_choices(self) -> None:
+        lang = self.lang
+        pairs = (
+            ("auto", t("mode_render_auto", lang)),
+            ("layered_25d", t("mode_render_25d", lang)),
+            ("procedural_2d", t("mode_render_2d", lang)),
+            ("vrm_3d", t("mode_render_vrm", lang)),
+        )
+        self._render_mode_code_to_label = {code: lbl for code, lbl in pairs}
+        self._render_mode_label_to_code = {lbl: code for code, lbl in pairs}
+        self._updating_vars = True
+        try:
+            self.cmb_render_mode.configure(values=[lbl for _, lbl in pairs])
+            cur_lbl = self._render_mode_code_to_label.get(
+                self._render_mode_code, self._render_mode_code_to_label["auto"]
+            )
+            self.var_render_mode.set(cur_lbl)
+        finally:
+            self._updating_vars = False
+
+    def _apply_avatar_catalog(self, catalog: dict[str, Any]) -> None:
+        if not isinstance(catalog, dict):
+            return
+        profiles = catalog.get("profiles")
+        if isinstance(profiles, list):
+            self._avatar_profiles = [p for p in profiles if isinstance(p, dict)]
+            self._profile_label_to_id.clear()
+            self._profile_id_to_label.clear()
+            labels: list[str] = []
+            for p in self._avatar_profiles:
+                pid = str(p.get("profile_id") or "").strip()
+                if not pid:
+                    continue
+                base_lbl = str(p.get("label") or pid).strip()
+                tags: list[str] = []
+                if p.get("has_layered_25d"):
+                    tags.append("2.5D")
+                if p.get("has_vrm_3d"):
+                    tags.append("3D VRM")
+                if not tags:
+                    tags.append("2D")
+                disp = f"{base_lbl} [{'/'.join(tags)}]"
+                if disp in self._profile_label_to_id:
+                    disp = f"{disp} ({pid})"
+                self._profile_label_to_id[disp] = pid
+                self._profile_id_to_label[pid] = disp
+                labels.append(disp)
+            self._updating_vars = True
+            try:
+                self.cmb_avatar_profile.configure(values=labels)
+                active_pid = str(catalog.get("resolved_profile") or catalog.get("active_profile") or "")
+                if active_pid in self._profile_id_to_label:
+                    self.var_avatar_profile.set(self._profile_id_to_label[active_pid])
+                elif labels:
+                    self.var_avatar_profile.set(labels[0])
+            finally:
+                self._updating_vars = False
+        rm = str(catalog.get("render_mode") or "")
+        if rm in ("auto", "layered_25d", "procedural_2d", "vrm_3d"):
+            self._render_mode_code = rm
+            self._sync_render_mode_choices()
+        if "vrm_auto_downgrade_in_game" in catalog:
+            self._updating_vars = True
+            try:
+                self.var_vrm_game_downgrade.set(bool(catalog["vrm_auto_downgrade_in_game"]))
+            finally:
+                self._updating_vars = False
+
+    def _refresh_avatar_catalog(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                return
+            code, body = res
+            if code == 200 and isinstance(body, dict):
+                self._apply_avatar_catalog(body)
+
+        def _done_state(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                return
+            code, body = res
+            if code == 200 and isinstance(body, dict):
+                self._apply_avatar_state_sync(body)
+
+        self._run_async(lambda: self.http.request_json("/v1/avatar/catalog"), _done)
+        self._run_async(lambda: self.http.request_json("/v1/avatar/state"), _done_state)
+
+    def _on_avatar_profile_selected(self) -> None:
+        if self._updating_vars:
+            return
+        disp = self.var_avatar_profile.get()
+        pid = self._profile_label_to_id.get(disp)
+        if not pid:
+            return
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                if isinstance(res[1].get("catalog"), dict):
+                    self._apply_avatar_catalog(res[1]["catalog"])
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/avatar/select", method="POST", payload={"active_profile": pid}),
+            _done,
+        )
+
+    def _on_render_mode_selected(self) -> None:
+        if self._updating_vars:
+            return
+        lbl = self.var_render_mode.get()
+        code = self._render_mode_label_to_code.get(lbl, "auto")
+        self._render_mode_code = code
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                if isinstance(res[1].get("catalog"), dict):
+                    self._apply_avatar_catalog(res[1]["catalog"])
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/avatar/select", method="POST", payload={"render_mode": code}),
+            _done,
+        )
+
+    def _on_vrm_game_downgrade_toggle(self) -> None:
+        if self._updating_vars:
+            return
+        val = bool(self.var_vrm_game_downgrade.get())
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/avatar/select", method="POST", payload={"vrm_auto_downgrade_in_game": val}
+            ),
             lambda res, err: self._set_feedback(self.lbl_partner_feedback, res, err),
+        )
+
+    def _on_add_avatar_folder(self) -> None:
+        if self.withdraw:
+            return
+        picked = filedialog.askdirectory(parent=self.root, title=t("btn_avatar_add_folder", self.lang))
+        if not picked:
+            return
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                if isinstance(res[1].get("catalog"), dict):
+                    self._apply_avatar_catalog(res[1]["catalog"])
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/avatar/register_source", method="POST", payload={"path": picked, "activate": True}
+            ),
+            _done,
+        )
+
+    def _on_add_avatar_vrm(self) -> None:
+        if self.withdraw:
+            return
+        picked = filedialog.askopenfilename(
+            parent=self.root,
+            title=t("btn_avatar_add_vrm", self.lang),
+            filetypes=[("VRM / glTF", "*.vrm *.glb"), ("All Files", "*.*")],
+        )
+        if not picked:
+            return
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                if isinstance(res[1].get("catalog"), dict):
+                    self._apply_avatar_catalog(res[1]["catalog"])
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/avatar/register_source", method="POST", payload={"path": picked, "activate": True}
+            ),
+            _done,
+        )
+
+    def _apply_overlay_state(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
+        merged_cfg = dict(self._overlay_state.get("config") or {})
+        merged_cfg.update(cfg)
+        if "locked" in state and "locked" not in cfg:
+            merged_cfg["locked"] = bool(state["locked"])
+        if "enabled" in state and "enabled" not in cfg:
+            merged_cfg["enabled"] = bool(state["enabled"])
+        self._overlay_state = {
+            "running": bool(state.get("running", self._overlay_state.get("running", False))),
+            "config": merged_cfg,
+        }
+        self._updating_vars = True
+        try:
+            self.var_overlay_hover_fade.set(bool(merged_cfg.get("hover_fade_when_locked", True)))
+            raw_sc = _as_float(merged_cfg.get("scale"), 1.0)
+            self.var_overlay_scale.set(_scale_to_combo_label(raw_sc if raw_sc is not None else 1.0))
+        finally:
+            self._updating_vars = False
+        self._render_overlay_badge()
+
+    def _render_overlay_badge(self) -> None:
+        lang = self.lang
+        cfg = self._overlay_state.get("config") if isinstance(self._overlay_state.get("config"), dict) else {}
+        locked = bool(cfg.get("locked", False))
+        active = bool(self._overlay_state.get("running", False) or cfg.get("enabled", False))
+        if locked:
+            self.lbl_overlay_lock_badge.configure(
+                text=t("badge_overlay_locked", lang), bg="#3B2F0B", fg=PALETTE["amber"]
+            )
+        elif active:
+            self.lbl_overlay_lock_badge.configure(
+                text=t("badge_overlay_unlocked", lang), bg="#0B3B2C", fg=PALETTE["emerald"]
+            )
+        else:
+            self.lbl_overlay_lock_badge.configure(
+                text=t("badge_overlay_closed", lang), bg="#1E293B", fg=PALETTE["muted"]
+            )
+
+    def _refresh_overlay_status(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                return
+            code, body = res
+            if code == 200 and isinstance(body, dict):
+                self._apply_overlay_state(body)
+
+        self._run_async(lambda: self.http.request_json("/v1/overlay/status"), _done)
+
+    def _on_overlay_toggle(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                self._apply_overlay_state(res[1])
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/overlay/action", method="POST", payload={"action": "toggle"}),
+            _done,
+        )
+
+    def _on_overlay_lock_toggle(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                self._apply_overlay_state(res[1])
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/overlay/action", method="POST", payload={"action": "toggle_lock"}),
+            _done,
+        )
+
+    def _on_overlay_hover_fade_toggle(self) -> None:
+        if self._updating_vars:
+            return
+        val = bool(self.var_overlay_hover_fade.get())
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/overlay/config", method="POST", payload={"hover_fade_when_locked": val}
+            ),
+            lambda res, err: self._set_feedback(self.lbl_partner_feedback, res, err),
+        )
+
+    def _on_overlay_scale_selected(self) -> None:
+        if self._updating_vars:
+            return
+        lbl = self.var_overlay_scale.get()
+        scale_val = _OVERLAY_SCALE_MAP.get(lbl, 1.0)
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                self._apply_overlay_state(res[1])
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/overlay/config", method="POST", payload={"scale": scale_val}
+            ),
+            _done,
+        )
+
+    def _on_overlay_reset_pos(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                self._apply_overlay_state(res[1])
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/overlay/action", method="POST", payload={"action": "reset"}
+            ),
+            _done,
         )
 
     def _refresh_jobs_and_agency(self) -> None:
@@ -1567,6 +2677,8 @@ class ReverieNativePartnerApp:
             trash = data.get("trash_mods") or []
             self._trash_entries = [str(x.get("trash_entry") or x.get("name") or "") for x in trash if x]
             tele = data.get("telemetry") if isinstance(data.get("telemetry"), dict) else {}
+            if "vault_used_mb" in tele:
+                self._render_disk_floor({"vault_used_mb": tele["vault_used_mb"]})
             self.lbl_vault_info.configure(
                 text=t(
                     "lbl_vault_info",
@@ -1597,8 +2709,457 @@ class ReverieNativePartnerApp:
                     ),
                 )
 
+        def _done_study(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                return
+            code, data = res
+            if code != 200 or not isinstance(data, dict):
+                return
+            cfg = data.get("config") if isinstance(data.get("config"), dict) else data
+            tele = data.get("telemetry") if isinstance(data.get("telemetry"), dict) else {}
+            if tele:
+                self._render_disk_floor(tele)
+            enabled = cfg.get("enabled", data.get("enabled"))
+            if enabled is not None:
+                self._updating_vars = True
+                try:
+                    self.var_auto_rom_study.set(bool(enabled))
+                finally:
+                    self._updating_vars = False
+
+            # Limits entries: only overwrite on initial load or when not being edited
+            if not self._limits_loaded or not self._limits_entry_focused():
+                min_free = _as_float(
+                    cfg.get("disk_min_free_gb", cfg.get("min_free_gb")),
+                    _as_float(tele.get("disk_hard_floor_gb")),
+                )
+                cap = _as_float(
+                    cfg.get("vault_budget_mb", cfg.get("vault_cap_mb")),
+                    _as_float(tele.get("vault_budget_mb")),
+                )
+                if min_free is not None:
+                    self.var_min_free_gb.set(f"{min_free:.1f}")
+                if cap is not None:
+                    self.var_vault_cap_mb.set(f"{cap:.0f}")
+                if min_free is not None or cap is not None:
+                    self._limits_loaded = True
+
+            root_slugs_map = cfg.get("root_slugs") if isinstance(cfg.get("root_slugs"), dict) else {}
+            indexed_by_root = (
+                data.get("indexed_files_by_root")
+                if isinstance(data.get("indexed_files_by_root"), dict)
+                else {}
+            )
+            roots = data.get("roots")
+            if not isinstance(roots, list):
+                raw_study_roots = cfg.get("study_roots")
+                if isinstance(raw_study_roots, list):
+                    roots = [
+                        {
+                            "path": str(rp),
+                            "slug": str(root_slugs_map.get(str(rp), "")),
+                            "indexed_files": int(indexed_by_root.get(str(root_slugs_map.get(str(rp), "")), 0) or 0),
+                        }
+                        for rp in raw_study_roots
+                    ]
+                else:
+                    roots = cfg.get("roots") if isinstance(cfg.get("roots"), list) else []
+            for iid in self.tree_study_roots.get_children():
+                self.tree_study_roots.delete(iid)
+            self._study_row_targets.clear()
+            total_files = 0
+            for r in roots[:50]:
+                if isinstance(r, dict):
+                    path = str(r.get("path") or r.get("root") or "")
+                    slug = str(r.get("slug") or root_slugs_map.get(path, ""))
+                    files: Any = r.get(
+                        "indexed_files",
+                        r.get("file_count", r.get("files", indexed_by_root.get(slug, 0))),
+                    )
+                else:
+                    path = str(r)
+                    slug = str(root_slugs_map.get(path, ""))
+                    files = indexed_by_root.get(slug, 0)
+                if isinstance(files, (list, tuple)):
+                    files = len(files)
+                n_files = int(_as_float(files, 0.0) or 0)
+                total_files += n_files
+                iid = self.tree_study_roots.insert("", "end", values=(f"[Local] {path}", slug, n_files))
+                self._study_row_targets[iid] = path
+
+            ssh_roots = data.get("remote_ssh_roots")
+            if not isinstance(ssh_roots, list):
+                ssh_roots = cfg.get("remote_ssh_roots") if isinstance(cfg.get("remote_ssh_roots"), list) else []
+            ssh_slugs_map = cfg.get("ssh_root_slugs") if isinstance(cfg.get("ssh_root_slugs"), dict) else {}
+            for sr in ssh_roots[:50]:
+                if not isinstance(sr, dict):
+                    continue
+                al = str(sr.get("alias") or "")
+                rpath = str(sr.get("remote_path") or "")
+                slug = str(sr.get("slug") or ssh_slugs_map.get(al, ""))
+                n_files = int(_as_float(sr.get("indexed_files", indexed_by_root.get(slug, 0)), 0.0) or 0)
+                st_tag = str(sr.get("last_status") or "")
+                total_files += n_files
+                label = f"[SSH] ssh://{al} ({rpath})"
+                files_cell: Any = f"{n_files} ({st_tag})" if st_tag and st_tag != "ready" else n_files
+                iid = self.tree_study_roots.insert("", "end", values=(label, slug, files_cell))
+                self._study_row_targets[iid] = slug or al
+            total = _as_float(
+                data.get("total_indexed_files", data.get("total_indexed", data.get("indexed_total"))),
+                float(total_files),
+            )
+            self._scan_total = int(total or 0)
+            last_scan = data.get("last_scan_result") if isinstance(data.get("last_scan_result"), dict) else {}
+            self._scan_status = str(
+                last_scan.get("status")
+                or data.get("scan_status")
+                or data.get("state")
+                or ("on" if enabled else "off")
+            )
+            tax = data.get("taxonomy")
+            if isinstance(tax, dict):
+                self._taxonomy_summary = dict(tax)
+            self._render_scan_summary()
+            self._render_taxonomy_breakdown()
+
+        def _done_prefs(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                return
+            code, data = res
+            if code != 200 or not isinstance(data, dict):
+                return
+            for iid in self.tree_preferences.get_children():
+                self.tree_preferences.delete(iid)
+            prefs = data.get("preferences")
+            if not isinstance(prefs, list):
+                prefs = data.get("items") if isinstance(data.get("items"), list) else []
+            for p in prefs[:100]:
+                if not isinstance(p, dict):
+                    continue
+                raw_val = (
+                    p.get("pref_value")
+                    if p.get("pref_value") is not None
+                    else (p.get("value") if p.get("value") is not None else p.get("val", ""))
+                )
+                self.tree_preferences.insert(
+                    "",
+                    "end",
+                    values=(
+                        str(p.get("pref_key") or p.get("key") or ""),
+                        str(p.get("category") or p.get("cat") or ""),
+                        str(raw_val)[:160],
+                        "✓" if p.get("pinned") else "-",
+                    ),
+                )
+
         self._run_async(lambda: self.http.request_json("/v1/mods/managed"), _done_mods)
         self._run_async(lambda: self.http.request_json("/v1/sensory/glossary"), _done_gl)
+        self._run_async(lambda: self.http.request_json("/v1/self_study/status"), _done_study)
+        self._run_async(lambda: self.http.request_json("/v1/memory/preferences"), _done_prefs)
+
+    def _limits_entry_focused(self) -> bool:
+        try:
+            focus = self.root.focus_get()
+        except Exception:
+            return False
+        return focus is not None and focus in (self.ent_min_free_gb, self.ent_vault_cap_mb)
+
+    def _render_scan_summary(self) -> None:
+        self.lbl_scan_summary.configure(
+            text=t("lbl_scan_summary", self.lang, total=self._scan_total, status=self._scan_status)
+        )
+
+    def _render_taxonomy_breakdown(self) -> None:
+        tax = self._taxonomy_summary if isinstance(self._taxonomy_summary, dict) else {}
+        shards = int(_as_float(tax.get("total_shards"), 0.0) or 0)
+        by_genre = tax.get("by_genre") if isinstance(tax.get("by_genre"), dict) else {}
+        short_labels = {
+            "ai_llm": "AI/LLM",
+            "gamedev_3d": "3D/Game",
+            "app_web": "App/UI",
+            "system_ops": "Ops",
+            "writing_docs": "Docs",
+            "data_schema": "Data",
+            "general": "General",
+        }
+        parts: list[str] = [f"Shards: {shards}" if self.lang == "en" else f"シャード: {shards}個"]
+        for g_key, cnt in sorted(by_genre.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:5]:
+            parts.append(f"{short_labels.get(str(g_key), str(g_key))}: {int(cnt)}")
+        self.lbl_taxonomy_breakdown.configure(
+            text=t("lbl_taxonomy_summary", self.lang, summary=" · ".join(parts))
+        )
+
+    def _render_disk_floor(self, tele: dict[str, Any] | None = None) -> None:
+        """Refresh C: free / hard-floor / headroom meter and the color-coded badge."""
+        if isinstance(tele, dict) and tele:
+            merged = dict(self._floor_tele)
+            merged.update(tele)
+            self._floor_tele = merged
+            used = _as_float(tele.get("vault_used_mb"))
+            if used is not None:
+                self._vault_used_mb = used
+        tl = self._floor_tele
+        free: float | None = None
+        for k in ("effective_free_gb", "c_drive_free_gb", "disk_free_gb"):
+            free = _as_float(tl.get(k))
+            if free is not None:
+                break
+        if free is None:
+            self.lbl_disk_floor_meter.configure(text="-")
+            self.lbl_floor_badge.configure(text="", bg=PALETTE["surface"], fg=PALETTE["muted"])
+            return
+        floor = _as_float(tl.get("disk_hard_floor_gb"), 100.0) or 0.0
+        headroom = _as_float(tl.get("disk_headroom_gb"), free - floor)
+        if headroom is None:
+            headroom = free - floor
+        budget = _as_float(tl.get("vault_budget_mb"), 2048.0) or 0.0
+        self.lbl_disk_floor_meter.configure(
+            text=t(
+                "lbl_disk_floor_meter",
+                self.lang,
+                free_gb=free,
+                floor_gb=floor,
+                headroom=headroom,
+                used_mb=self._vault_used_mb,
+                budget_mb=budget,
+            )
+        )
+        tier = str(tl.get("storage_tier") or "").upper()
+        if (
+            bool(tl.get("storage_freeze_active"))
+            or tier in ("STORAGE_FLOOR_FREEZE", "FREEZE", "FROZEN", "CRITICAL", "RED")
+            or (floor > 0.0 and headroom < 0.0)
+        ):
+            state = "freeze"
+        elif tier in ("CONSOLIDATE", "AMBER", "YELLOW", "LOW", "TIGHT") or headroom < max(10.0, floor * 0.1):
+            state = "consolidate"
+        else:
+            state = "ready"
+        key, bg, fg = FLOOR_BADGE_STYLES[state]
+        self.lbl_floor_badge.configure(text=t(key, self.lang), bg=bg, fg=fg)
+
+    def _on_save_disk_limits(self) -> None:
+        min_free = _as_float(str(self.var_min_free_gb.get()).strip())
+        cap = _as_float(str(self.var_vault_cap_mb.get()).strip())
+        if min_free is None or cap is None or not (0.0 <= min_free <= 100000.0) or not (1.0 <= cap <= 10000000.0):
+            self.lbl_memory_feedback.configure(text=t("msg_enter_text", self.lang))
+            return
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_memory_feedback, res, err)
+            self._limits_loaded = False
+            self._refresh_memory_and_glossary()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/self_study/config",
+                method="POST",
+                payload={"disk_min_free_gb": min_free, "vault_budget_mb": cap},
+            ),
+            _done,
+        )
+
+    def _on_toggle_auto_rom_study(self) -> None:
+        if self._updating_vars:
+            return
+        enabled = bool(self.var_auto_rom_study.get())
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_memory_feedback, res, err)
+            self._refresh_memory_and_glossary()
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/self_study/config", method="POST", payload={"enabled": enabled}),
+            _done,
+        )
+
+    def _on_add_study_root(self) -> None:
+        if self.withdraw:
+            return
+        picked = filedialog.askdirectory(parent=self.root, title=t("btn_add_study_root", self.lang))
+        if not picked:
+            return
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_memory_feedback, res, err)
+            self._refresh_memory_and_glossary()
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/self_study/config", method="POST", payload={"add_root": picked}),
+            _done,
+        )
+
+    def _on_open_ssh_dialog(self) -> None:
+        if self.withdraw:
+            return
+        lang = self.lang
+        dlg = tk.Toplevel(self.root)
+        dlg.title(t("dlg_ssh_title", lang))
+        dlg.configure(bg=PALETTE["bg"])
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, style="Card.TFrame", padding=(14, 12))
+        frm.pack(fill="both", expand=True, padx=8, pady=8)
+
+        var_alias = tk.StringVar(value="")
+        var_target = tk.StringVar(value="")
+        var_path = tk.StringVar(value="")
+        var_port = tk.StringVar(value="22")
+        var_os = tk.StringVar(value="auto")
+        var_node = tk.StringVar(value="")
+
+        rows = (
+            (t("lbl_ssh_alias", lang), var_alias, 26),
+            (t("lbl_ssh_target", lang), var_target, 26),
+            (t("lbl_ssh_path", lang), var_path, 26),
+            (t("lbl_ssh_port", lang), var_port, 10),
+            (t("lbl_ssh_mesh_node", lang), var_node, 18),
+        )
+        for idx, (lbl, var, w) in enumerate(rows):
+            ttk.Label(frm, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=3, padx=(0, 8))
+            ttk.Entry(frm, textvariable=var, width=w, style="Dark.TEntry").grid(row=idx, column=1, sticky="w", pady=3)
+
+        os_row = len(rows)
+        ttk.Label(frm, text=t("lbl_ssh_os", lang), style="Card.TLabel").grid(row=os_row, column=0, sticky="w", pady=3, padx=(0, 8))
+        ttk.Combobox(
+            frm,
+            textvariable=var_os,
+            values=("auto", "windows", "posix"),
+            state="readonly",
+            width=14,
+            style="Dark.TCombobox",
+        ).grid(row=os_row, column=1, sticky="w", pady=3)
+
+        lbl_status = ttk.Label(frm, text="", style="CardMuted.TLabel", wraplength=340)
+        lbl_status.grid(row=os_row + 1, column=0, columnspan=2, sticky="w", pady=(6, 6))
+
+        def _build_entry() -> dict[str, Any] | None:
+            try:
+                port_val = int(var_port.get().strip() or "22")
+            except ValueError:
+                lbl_status.configure(text="Invalid port")
+                return None
+            return {
+                "alias": var_alias.get().strip(),
+                "ssh_target": var_target.get().strip(),
+                "remote_path": var_path.get().strip(),
+                "port": port_val,
+                "remote_os": var_os.get().strip() or "auto",
+                "linked_mesh_node": var_node.get().strip(),
+                "enabled": True,
+            }
+
+        def _do_test() -> None:
+            entry = _build_entry()
+            if entry is None:
+                return
+            lbl_status.configure(text="Testing SSH...")
+
+            def _done_t(res: Any, err: Exception | None) -> None:
+                if not dlg.winfo_exists():
+                    return
+                if err is not None or not res:
+                    lbl_status.configure(text=t("msg_offline_err", self.lang))
+                    return
+                code, body = res
+                if code == 200 and isinstance(body, dict):
+                    st = body.get("status", "unknown")
+                    os_det = body.get("remote_os_detected") or "-"
+                    cnt = body.get("top_entries_count", 0)
+                    msg = body.get("message", "")
+                    lbl_status.configure(text=f"[{st}] os={os_det}, entries={cnt} — {msg}"[:160])
+                else:
+                    msg = body.get("message", "") if isinstance(body, dict) else ""
+                    lbl_status.configure(text=f"HTTP {code}: {msg}"[:160])
+
+            self._run_async(
+                lambda: self.http.request_json("/v1/self_study/ssh_test", method="POST", payload=entry, timeout_sec=8.0),
+                _done_t,
+            )
+
+        def _do_add() -> None:
+            entry = _build_entry()
+            if entry is None:
+                return
+
+            def _done_a(res: Any, err: Exception | None) -> None:
+                self._set_feedback(self.lbl_memory_feedback, res, err)
+                self._refresh_memory_and_glossary()
+                if not dlg.winfo_exists():
+                    return
+                if err is None and res and res[0] == 200:
+                    try:
+                        dlg.destroy()
+                    except Exception:
+                        pass
+                elif res and isinstance(res[1], dict):
+                    lbl_status.configure(text=str(res[1].get("message") or f"HTTP {res[0]}")[:160])
+
+            self._run_async(
+                lambda: self.http.request_json("/v1/self_study/config", method="POST", payload={"add_ssh_root": entry}),
+                _done_a,
+            )
+
+        btn_row = ttk.Frame(frm, style="Card.TFrame")
+        btn_row.grid(row=os_row + 2, column=0, columnspan=2, sticky="e", pady=(4, 0))
+        ttk.Button(btn_row, text=t("btn_ssh_test", lang), style="Dark.TButton", command=_do_test).pack(side="left", padx=(0, 6))
+        ttk.Button(btn_row, text=t("btn_ssh_add", lang), style="Accent.TButton", command=_do_add).pack(side="left", padx=(0, 6))
+        ttk.Button(btn_row, text=t("btn_cancel", lang), style="Dark.TButton", command=dlg.destroy).pack(side="left")
+
+    def _on_forget_study_root(self) -> None:
+        sel = self.tree_study_roots.selection()
+        if not sel:
+            self.lbl_memory_feedback.configure(text=t("msg_select_row", self.lang))
+            return
+        iid = sel[0]
+        vals = self.tree_study_roots.item(iid, "values")
+        slug = str(vals[1]) if len(vals) > 1 else ""
+        target = self._study_row_targets.get(iid) or slug or (str(vals[0]) if vals else "")
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_memory_feedback, res, err)
+            self._refresh_memory_and_glossary()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/self_study/forget_root", method="POST", payload={"root": target, "root_slug": slug}
+            ),
+            _done,
+        )
+
+    def _on_scan_now(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is None and res and isinstance(res[1], dict) and res[1].get("status") == "frozen_disk_floor":
+                self.lbl_memory_feedback.configure(text=t("msg_floor_frozen", self.lang))
+            else:
+                self._set_feedback(self.lbl_memory_feedback, res, err)
+            self._refresh_memory_and_glossary()
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/self_study/scan_once", method="POST", payload={}, timeout_sec=60.0),
+            _done,
+        )
+
+    def _on_forget_preference(self) -> None:
+        sel = self.tree_preferences.selection()
+        if not sel:
+            self.lbl_memory_feedback.configure(text=t("msg_select_row", self.lang))
+            return
+        vals = self.tree_preferences.item(sel[0], "values")
+        key = str(vals[0]) if vals else ""
+        if not key:
+            self.lbl_memory_feedback.configure(text=t("msg_select_row", self.lang))
+            return
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_memory_feedback, res, err)
+            self._refresh_memory_and_glossary()
+
+        self._run_async(
+            lambda: self.http.request_json("/v1/memory/preferences/forget", method="POST", payload={"pref_key": key}),
+            _done,
+        )
 
     def _on_trash_mod(self) -> None:
         sel = self.tree_mods.selection()
@@ -1664,6 +3225,49 @@ class ReverieNativePartnerApp:
             _done,
         )
 
+    def _render_mesh_hub_badge(self) -> None:
+        if self._mesh_hub_online:
+            self.lbl_mesh_hub_status.configure(
+                text=t("lbl_mesh_hub_online", self.lang), bg="#0B3B2C", fg=PALETTE["emerald"]
+            )
+        else:
+            self.lbl_mesh_hub_status.configure(
+                text=t("lbl_mesh_hub_offline", self.lang), bg="#1E293B", fg=PALETTE["muted"]
+            )
+
+    def _refresh_mesh(self) -> None:
+        def _done_mesh(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                return
+            code, data = res
+            if code != 200 or not isinstance(data, dict):
+                return
+            self._mesh_hub_online = bool(data.get("hub_online"))
+            self._render_mesh_hub_badge()
+            for iid in self.tree_mesh_nodes.get_children():
+                self.tree_mesh_nodes.delete(iid)
+            nodes = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
+            for nid, nd in sorted(nodes.items()):
+                if not isinstance(nd, dict):
+                    continue
+                online = bool(nd.get("online"))
+                st_str = "ONLINE" if online else "OFFLINE"
+                cpu = _as_float(nd.get("cpu_pct"))
+                gpu = _as_float(nd.get("gpu_util_pct"))
+                cpu_s = f"{cpu:.0f}%" if cpu is not None else "-"
+                gpu_s = f"{gpu:.0f}%" if gpu is not None else "-"
+                disk = _as_float(nd.get("disk_c_free_gb"))
+                disk_s = f"{disk:.1f} GB" if disk is not None else "-"
+                act = str(nd.get("activity_state") or "-")
+                fg_app = str(nd.get("foreground_app") or "")
+                if fg_app:
+                    act = f"{act} ({fg_app})"
+                if nd.get("busy_defer_ssh"):
+                    act = f"{act} [SSH deferred]"
+                self.tree_mesh_nodes.insert("", "end", values=(nid, st_str, f"CPU {cpu_s} / GPU {gpu_s}", disk_s, act[:80]))
+
+        self._run_async(lambda: self.http.request_json("/v1/mesh/status?refresh=1", timeout_sec=3.0), _done_mesh)
+
     def _on_privacy_unlock(self, ttl_sec: float) -> None:
         scope = self.var_unlock_scope.get() or "password_managers"
         self._run_async(
@@ -1682,6 +3286,19 @@ class ReverieNativePartnerApp:
         )
 
     def _set_feedback(self, label: ttk.Label, res: Any, err: Exception | None) -> None:
+        if isinstance(err, urllib.error.HTTPError):
+            try:
+                raw = err.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw.strip() else {}
+                msg = (
+                    str(parsed.get("message") or parsed.get("error") or err.reason or "").strip()
+                    if isinstance(parsed, dict)
+                    else str(parsed).strip()
+                )
+            except Exception:
+                msg = str(err.reason or err).strip()
+            label.configure(text=f"HTTP {err.code}: {msg}" if msg else f"HTTP {err.code}")
+            return
         if err is not None or not res:
             label.configure(text=t("msg_offline_err", self.lang))
             return
@@ -1689,42 +3306,101 @@ class ReverieNativePartnerApp:
         if code == 200:
             label.configure(text=t("msg_action_ok", self.lang))
         else:
-            label.configure(text=f"HTTP {code}: {data.get('message', '')}")
+            msg = (
+                str(data.get("message") or data.get("error") or "").strip()
+                if isinstance(data, dict)
+                else str(data).strip()
+            )
+            label.configure(text=f"HTTP {code}: {msg}" if msg else f"HTTP {code}")
 
     # ------------------------------------------------------------------
     # Clean Close-to-Tray Exit (`0 MB` UI RAM release)
     # ------------------------------------------------------------------
+
+    def _abort_sse_socket_nonblocking(self) -> None:
+        """Abort underlying Winsock recv() directly without acquiring BufferedReader's C lock on UI thread."""
+        sock = self._sse_sock
+        self._sse_sock = None
+        self._sse_resp = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _fast_destroy_tk_root(root: tk.Tk) -> None:
+        """Destroy the root Tk window in one atomic Tcl/Win32 pass (~25 ms vs ~120 ms bottom-up cascade)."""
+        try:
+            root.tk.eval("foreach _rev_id [after info] { catch { after cancel $_rev_id } }")
+        except Exception:
+            pass
+        cmds: list[str] = []
+        stack: list[Any] = [root]
+        while stack:
+            w = stack.pop()
+            tc = getattr(w, "_tclCommands", None)
+            if tc:
+                cmds.extend(tc)
+                w._tclCommands = None
+            ch = getattr(w, "children", None)
+            if isinstance(ch, dict) and ch:
+                stack.extend(ch.values())
+                ch.clear()
+        root.tk.call("destroy", root._w)
+        for name in cmds:
+            try:
+                root.tk.deletecommand(name)
+            except Exception:
+                pass
+        if getattr(tk, "_default_root", None) is root:
+            setattr(tk, "_default_root", None)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         self._stop_event.set()
-        if self._sse_resp is not None:
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.disable()
+        try:
+            # Hide window immediately (<2 ms) via Win32 ShowWindow(SW_HIDE) before tearing down sockets/widgets.
             try:
-                self._sse_resp.close()
+                self.root.withdraw()
             except Exception:
                 pass
-        if self._after_id is not None:
+            self._abort_sse_socket_nonblocking()
+            if self._after_id is not None:
+                try:
+                    self.root.after_cancel(self._after_id)
+                except Exception:
+                    pass
+                self._after_id = None
             try:
-                self.root.after_cancel(self._after_id)
+                self.boot_progress.stop()
             except Exception:
                 pass
-            self._after_id = None
-        try:
-            self.boot_progress.stop()
-        except Exception:
-            pass
-        try:
-            self.root.quit()
-        except Exception:
-            pass
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
-        if self._mutex is not None:
-            self._mutex.release()
+            try:
+                self.root.quit()
+            except Exception:
+                pass
+            try:
+                self._fast_destroy_tk_root(self.root)
+            except Exception:
+                try:
+                    self.root.destroy()
+                except Exception:
+                    pass
+            if self._mutex is not None:
+                self._mutex.release()
+        finally:
+            if gc_was_enabled:
+                gc.enable()
 
     def run(self) -> int:
         try:
@@ -1742,6 +3418,7 @@ def run_headless_self_check() -> dict[str, Any]:
     """Verify withdrawn Tk lifecycle, engram_loading->paired_online->standalone_demo, JA<->EN <50ms, RAM <45MB."""
     t0 = time.perf_counter()
     state = {"mode": "engram_loading", "lang": "ja"}
+    sse_stop = threading.Event()
 
     class _MockHandler(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:
@@ -1772,17 +3449,33 @@ def run_headless_self_check() -> dict[str, Any]:
                     200,
                     {
                         "status": "ok",
-                        "version": "0.3.2",
+                        "version": "0.8.0",
                         "focus_state": "MICRO_PAUSE",
                         "active_project": "demo-project",
                         "policy": {"presence_mode": "adaptive_learned", "observation_mode": "metadata_only"},
-                        "ui_prefs": {"lang": state["lang"]},
+                        "ui_prefs": {
+                            "lang": state["lang"],
+                            "tts_voice_enabled": True,
+                            "auto_mute_tts_in_game": True,
+                        },
                         "active_unlocks": [],
                         "privacy_blocked_count": 0,
                         "engram_online": m != "standalone_demo",
                         "brain_link_state": m,
                         "brain_link": brain,
-                        "telemetry": {"process_private_mb": 26.5, "disk_free_gb": 120.0, "vault_used_mb": 1.2, "storage_tier": "GREEN"},
+                        "telemetry": {
+                            "process_private_mb": 26.5,
+                            "disk_free_gb": 145.2,
+                            "vault_used_mb": 1.2,
+                            "c_drive_free_gb": 145.2,
+                            "effective_free_gb": 145.2,
+                            "disk_hard_floor_gb": 100.0,
+                            "disk_headroom_gb": 45.2,
+                            "storage_tier": "ABUNDANT",
+                            "storage_freeze_active": False,
+                            "storage_freeze_reason": "",
+                            "vault_budget_mb": 2048.0,
+                        },
                         "avatar": {"mode": "procedural_2d", "outfit": "maid", "power_saver_active": False},
                         "watched_logs_count": 0,
                         "log_error_count": 0,
@@ -1813,6 +3506,100 @@ def run_headless_self_check() -> dict[str, Any]:
                 return
             if self.path == "/v1/sensory/glossary":
                 self._send(200, {"status": "ok", "entries": []})
+                return
+            if self.path.split("?", 1)[0] == "/v1/self_study/status":
+                self._send(
+                    200,
+                    {
+                        "status": "ok",
+                        "enabled": True,
+                        "min_free_gb": 100.0,
+                        "vault_cap_mb": 2048,
+                        "roots": [{"path": "D:/study/demo", "slug": "demo", "indexed_files": 12}],
+                        "remote_ssh_roots": [
+                            {
+                                "alias": "desktop",
+                                "remote_path": "D:/Workspace",
+                                "slug": "ssh_desktop_a1b2c3d4",
+                                "indexed_files": 5,
+                                "last_status": "ok",
+                            }
+                        ],
+                        "total_indexed": 17,
+                        "scan_status": "idle",
+                        "taxonomy": {
+                            "total_files": 17,
+                            "total_shards": 3,
+                            "by_genre": {"ai_llm": 9, "gamedev_3d": 5, "writing_docs": 3},
+                            "by_root": {"demo": 12, "ssh_desktop_a1b2c3d4": 5},
+                            "top_projects": [{"project_tag": "demo_ai", "genre": "ai_llm", "count": 9}],
+                            "shards": [],
+                        },
+                        "telemetry": {
+                            "c_drive_free_gb": 145.2,
+                            "effective_free_gb": 145.2,
+                            "disk_hard_floor_gb": 100.0,
+                            "disk_headroom_gb": 45.2,
+                            "storage_tier": "ABUNDANT",
+                            "storage_freeze_active": False,
+                            "vault_budget_mb": 2048.0,
+                        },
+                    },
+                )
+                return
+            if self.path.split("?", 1)[0] == "/v1/mesh/status":
+                self._send(
+                    200,
+                    {
+                        "status": "ok",
+                        "enabled": True,
+                        "hub_online": True,
+                        "nodes": {
+                            "notebook": {
+                                "node_id": "notebook",
+                                "online": True,
+                                "cpu_pct": 18.0,
+                                "gpu_util_pct": 5.0,
+                                "disk_c_free_gb": 145.2,
+                                "activity_state": "active",
+                                "busy_defer_ssh": False,
+                            },
+                            "desktop": {
+                                "node_id": "desktop",
+                                "online": True,
+                                "cpu_pct": 42.0,
+                                "gpu_util_pct": 82.0,
+                                "disk_c_free_gb": 220.5,
+                                "activity_state": "heavy_game_or_compute",
+                                "busy_defer_ssh": True,
+                            },
+                        },
+                    },
+                )
+                return
+            if self.path.split("?", 1)[0] == "/v1/memory/preferences":
+                self._send(
+                    200,
+                    {
+                        "status": "ok",
+                        "preferences": [
+                            {"key": "reply_tone", "category": "style", "value": "gentle", "pinned": False},
+                            {"key": "break_cycle_min", "category": "habit", "value": "50", "pinned": True},
+                        ],
+                    },
+                )
+                return
+            if self.path.split("?", 1)[0] == "/v1/events/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    sse_stop.wait(12.0)
+                except Exception:
+                    pass
                 return
             self._send(200, {"status": "ok"})
 
@@ -1846,8 +3633,9 @@ def run_headless_self_check() -> dict[str, Any]:
             withdraw=True,
             poll_interval_sec=0.12,
             offline_grace_sec=3.0,
-            enable_sse_listener=False,
+            enable_sse_listener=True,
         )
+        close_ms = 0.0
         try:
             # 1. Verify engram_loading banner shown
             deadline = time.perf_counter() + 4.0
@@ -1860,17 +3648,27 @@ def run_headless_self_check() -> dict[str, Any]:
             assert app._boot_banner_visible is True
             loading_pill = str(app.lbl_status_pill.cget("text"))
 
+            # Let initial one-time boot refresh threads settle before UI micro-benchmark
+            for _ in range(6):
+                app.root.update()
+                time.sleep(0.025)
+            gc.collect()
+
             # 2. Live language toggle ja -> en -> ja (< 50 ms each)
             sw_en_ms = app.set_language("en", persist=True, broadcast_server=True)
             app.root.update_idletasks()
             tab0_en = str(app.notebook.tab(0, "text"))
             assert tab0_en == "Partner & Presence", f"Expected English tab title, got {tab0_en!r}"
+            tab3_en = str(app.notebook.tab(2, "text"))
+            assert tab3_en == "Memory & Self-Study", f"Expected English Tab 3 title, got {tab3_en!r}"
             assert sw_en_ms < 50.0, f"JA->EN switch too slow: {sw_en_ms:.2f} ms"
 
             sw_ja_ms = app.set_language("ja", persist=True, broadcast_server=True)
             app.root.update_idletasks()
             tab0_ja = str(app.notebook.tab(0, "text"))
             assert tab0_ja == "相棒・プレゼンス", f"Expected Japanese tab title, got {tab0_ja!r}"
+            tab3_ja = str(app.notebook.tab(2, "text"))
+            assert tab3_ja == "記憶・自己学習", f"Expected Japanese Tab 3 title, got {tab3_ja!r}"
             assert sw_ja_ms < 50.0, f"EN->JA switch too slow: {sw_ja_ms:.2f} ms"
 
             # 3. Transition engram_loading -> paired_online & verify banner auto-hides
@@ -1897,6 +3695,52 @@ def run_headless_self_check() -> dict[str, Any]:
             assert app._brain_state == "standalone_demo"
             standalone_pill = str(app.lbl_status_pill.cget("text"))
 
+            # 4b. Verify Phase 4, 5 & 6 Tab 1 / Tab 3 / Tab 4 widgets exist and populate from mock endpoints
+            for attr in (
+                "rb_rom_study",
+                "rb_murmur_study",
+                "lbl_murmur_latest",
+                "btn_murmur_now",
+                "btn_murmur_confirm",
+                "btn_murmur_correct",
+                "lbl_taxonomy_breakdown",
+                "lbl_disk_floor_meter",
+                "lbl_floor_badge",
+                "btn_scan_now",
+                "btn_add_study_root",
+                "btn_add_ssh_root",
+                "btn_forget_pref",
+                "tree_study_roots",
+                "tree_preferences",
+                "lbl_mesh_hub_status",
+                "btn_mesh_refresh",
+                "tree_mesh_nodes",
+            ):
+                assert hasattr(app, attr), f"Missing Phase 4/5/6 widget: {attr}"
+            deadline4 = time.perf_counter() + 4.0
+            while time.perf_counter() < deadline4:
+                app.root.update()
+                if (
+                    len(app.tree_study_roots.get_children()) >= 2
+                    and app.tree_preferences.get_children()
+                    and len(app.tree_mesh_nodes.get_children()) >= 2
+                    and "100.0 GB" in str(app.lbl_disk_floor_meter.cget("text"))
+                ):
+                    break
+                time.sleep(0.025)
+            disk_floor_meter = str(app.lbl_disk_floor_meter.cget("text"))
+            assert "100.0 GB" in disk_floor_meter, f"Unexpected disk floor meter: {disk_floor_meter!r}"
+            assert len(app.tree_study_roots.get_children()) == 2
+            assert len(app.tree_preferences.get_children()) == 2
+            assert len(app.tree_mesh_nodes.get_children()) == 2
+            assert str(app.lbl_floor_badge.cget("text")), "Floor badge text must be populated"
+            assert str(app.rb_rom_study.cget("text")), "ROM study radio must be localized"
+            assert str(app.rb_murmur_study.cget("text")), "Murmur study radio must be localized"
+            assert str(app.lbl_murmur_latest.cget("text")), "Murmur latest label must be populated"
+            assert "AI/LLM: 9" in str(app.lbl_taxonomy_breakdown.cget("text")), (
+                f"Taxonomy breakdown missing genre counts: {app.lbl_taxonomy_breakdown.cget('text')!r}"
+            )
+
             # 5. Measure Private RAM footprint while Tk app is alive (< 45 MB budget)
             private_mb = 0.0
             try:
@@ -1907,7 +3751,19 @@ def run_headless_self_check() -> dict[str, Any]:
             except Exception:
                 private_mb = 0.0
             assert private_mb == 0.0 or private_mb < 45.0, f"Native GUI private RAM exceeded 45 MB: {private_mb} MB"
+
+            # 6. Verify non-blocking <100 ms close while SSE listener is actively blocked in readline()
+            deadline_sse = time.perf_counter() + 2.0
+            while time.perf_counter() < deadline_sse and app._sse_sock is None:
+                app.root.update()
+                time.sleep(0.02)
+            assert app._sse_sock is not None, "Expected active SSE socket before close() benchmark"
+            t_close = time.perf_counter()
+            app.close()
+            close_ms = round((time.perf_counter() - t_close) * 1000.0, 2)
+            assert close_ms < 100.0, f"Native GUI close() froze on SSE socket: {close_ms} ms"
         finally:
+            sse_stop.set()
             app.close()
             httpd.shutdown()
             httpd.server_close()
@@ -1917,8 +3773,12 @@ def run_headless_self_check() -> dict[str, Any]:
         "loading_pill": loading_pill,
         "paired_pill": paired_pill,
         "standalone_pill": standalone_pill,
+        "tab3_en": tab3_en,
+        "tab3_ja": tab3_ja,
+        "disk_floor_meter": disk_floor_meter,
         "ja_to_en_ms": round(sw_en_ms, 2),
         "en_to_ja_ms": round(sw_ja_ms, 2),
+        "close_ms": close_ms,
         "private_mb": private_mb,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }

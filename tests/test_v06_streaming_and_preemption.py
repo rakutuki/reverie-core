@@ -479,6 +479,64 @@ def test_p2_priority_preemption_retry_and_fast_offline_probe() -> None:
             offline_daemon.stop()
 
 
+def test_engram_offline_circuit_breaker_and_recovery() -> None:
+    """WP1 regression: offline background sync fast-skips via circuit breaker and recovers on force/chat."""
+    import socket
+    from reverie.memory.engram_client import EngramKernelClient
+
+    # Find an unbound loopback port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+
+    client = EngramKernelClient(
+        base_url=f"http://127.0.0.1:{closed_port}",
+        timeout_sec=1.0,
+        fast_probe_timeout_sec=0.2,
+        circuit_cooldown_sec=5.0,
+    )
+    assert client.is_circuit_open is False
+
+    # First call trips the circuit breaker
+    r1 = client.configure_mods_shelf(rescan=True)
+    assert r1.get("offline_degraded") is True
+    assert client.is_circuit_open is True
+
+    # Subsequent 10 background calls must fast-skip in < 0.05s total (not 10 x 2s!)
+    t0 = time.perf_counter()
+    for _ in range(10):
+        r_skip = client.configure_mods_shelf(rescan=True)
+        assert r_skip.get("offline_degraded") is True
+        assert r_skip.get("circuit_open") is True
+    fast_elapsed = time.perf_counter() - t0
+    assert fast_elapsed < 0.1, f"Circuit fast-skip too slow: {fast_elapsed:.3f}s"
+
+    # Explicit reset clears the cooldown immediately
+    client.reset_circuit()
+    assert client.is_circuit_open is False
+
+    # Recovery via live mock server using force=True health probe & chat_completions
+    with MockEngramV05Server() as mock_engram:
+        rec_client = EngramKernelClient(
+            base_url=mock_engram.base_url,
+            timeout_sec=2.0,
+            fast_probe_timeout_sec=0.5,
+            circuit_cooldown_sec=5.0,
+        )
+        # Artificially trip circuit then verify force=True & chat bypass and reset it
+        rec_client._trip_circuit("simulated_offline")
+        assert rec_client.is_circuit_open is True
+        h_forced = rec_client.health(force=True)
+        assert h_forced.get("offline_degraded") is not True
+        assert rec_client.is_circuit_open is False
+
+        rec_client._trip_circuit("simulated_offline_2")
+        assert rec_client.is_circuit_open is True
+        chat_res = rec_client.chat_completions([{"role": "user", "content": "ping"}])
+        assert chat_res.get("offline_degraded") is not True
+        assert rec_client.is_circuit_open is False
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -486,6 +544,7 @@ def main() -> None:
         test_speak_stream_sse_chunk_relay_and_cevio_sanitization,
         test_barge_in_cancels_upstream_stream_and_clears_speaking_state,
         test_p2_priority_preemption_retry_and_fast_offline_probe,
+        test_engram_offline_circuit_breaker_and_recovery,
     ]
     for fn in tests:
         fn()

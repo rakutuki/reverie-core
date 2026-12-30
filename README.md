@@ -2,7 +2,7 @@
 
 # reverie-core
 
-![version](https://img.shields.io/badge/version-v0.3.2%20Public%20Beta-blue) ![license](https://img.shields.io/badge/license-Apache--2.0-green) ![deps](https://img.shields.io/badge/deps-stdlib%20%2B%20psutil-lightgrey)
+![version](https://img.shields.io/badge/version-v0.8.0%20Public%20Beta-blue) ![license](https://img.shields.io/badge/license-Apache--2.0-green) ![deps](https://img.shields.io/badge/deps-stdlib%20%2B%20psutil-lightgrey)
 
 **Build a secretary, an assistant, and a partner truly your own.** — *A 27 MB zero-overhead resident companion AI that works quietly beside your coding, research, and daily workflows—combining 50 Hz 2.5D lip-sync conversation, async System-1/System-2 background execution, tunable privacy delegation, and private local memory growth (`engram-kernel-ai` powered).*
 
@@ -18,7 +18,7 @@
 
 1. **Setup** — run `SETUP-REVERIE.bat`. It is one-click and idempotent: it creates or reuses `.venv`, installs `psutil` + `reverie-core`, and prepares the gitignored `runtime/` directory and `runtime/avatar.example.json`.
 2. **Preview** — run `PREVIEW-REVERIE-DEMO.bat` for an instant standalone browser preview (`/avatar` and `/ui`) with the built-in procedural 2D avatar and a 1-click **Test 50Hz Lip-Sync Demo**. It works even before `engram-kernel-ai` `:18080` is installed, and connects automatically once `:18080` comes online.
-3. **Pair & reside** — install `engram-kernel-ai` (`v0.6.0` / `v0.7.1` on `:18080`, 48 TOPS NPU), then launch `START-REVERIE-TRAY.bat` for zero-console Win32 tray residency and the `< 0.2 s` zero-browser **Native Partner GUI** (`~20-30 MB` open / `0 MB` released on close to tray, live `:18080` NPU boot progress, and cross-synced `日本語 ⇄ English` UI). Reopen the native console anytime with `OPEN-REVERIE-GUI.bat`.
+3. **Pair & reside** — install `engram-kernel-ai` (`v0.6.0` / `v0.8.0` on `:18080`, 48 TOPS NPU), then launch `START-REVERIE-TRAY.bat` for zero-console Win32 tray residency and the `< 0.2 s` zero-browser **Native Partner GUI** (`~20-30 MB` open / `0 MB` released on close to tray, live `:18080` NPU boot progress, and cross-synced `日本語 ⇄ English` UI). Reopen the native console anytime with `OPEN-REVERIE-GUI.bat`.
 
 ```powershell
 cd <WORKSPACE_ROOT>\reverie-core
@@ -26,6 +26,7 @@ cd <WORKSPACE_ROOT>\reverie-core
 .\PREVIEW-REVERIE-DEMO.bat     # 2. standalone 2.5D avatar demo (:18090)
 .\START-REVERIE-TRAY.bat       # 3. tray residency + Native GUI (pass --minimized for silent start)
 .\OPEN-REVERIE-GUI.bat         # 4. reopen Native Partner GUI anytime (0 MB when closed)
+.\OPEN-REVERIE-OVERLAY.bat     # 5. frameless Win32 click-through desktop mascot (Alt+Shift+L lock)
 ```
 
 > Port conventions: `:18080` = `engram-kernel-ai`, `:18090` = `reverie-core`. `:8080` is reserved for an upstream desktop LLM (`<LAN_UPSTREAM_HOST>:8080`) and is never bound locally.
@@ -52,7 +53,13 @@ Autonomously generated `.aimod` files default to `"distribution_tier": "private_
 ## Architecture Highlights
 
 - **Zero-bloat**: `stdlib + psutil` only. No LangChain, no vector DB daemon, no Electron, no web framework. Resident Private RAM **`26.65 MB`**, idle CPU **`0.00%`**.
-- **Zero-Browser Native Partner GUI (`v0.3.2`)**: Dark-slate `tkinter/ttk` console (`~20–30 MB` while open, **`0 MB` released immediately** when closed to system tray) with live 3-state `:18080` NPU boot progress (`engram_loading` / `paired_online` / `standalone_demo`), 1-click 2.5D `/avatar` launch, and real-time cross-synced **`日本語 ⇄ English`** switching across Native GUI, Win32 Tray, 2.5D `/avatar` Stage, and Web `/hud` via `/v1/ui/prefs` + SSE.
+- **End-to-End TTS Speech × 50 Hz 5-Vowel Lip-Sync & Persistent Multi-Monitor Desktop Mascot (`v0.8.0`)**: Connect `engram-kernel-ai` (`:18080`) WinRT TTS speech, deterministic `< 1 ms` 50 Hz 5-vowel (`aa/ii/uu/ee/oo/sil`) fallback lip-sync, and real-time reply speech bubbles seamlessly across the transparent Win32 mascot, `/avatar` Stage, and `/hud`, with persistent `tts_voice_enabled` / `auto_mute_tts_in_game` preferences and instant `POST /v1/voice/stop` (`Alt+Shift+X`) mouth closure. The transparent mascot faithfully restores its saved coordinates (with negative-coordinate multi-monitor safe clamping), bottom-center anchored scaling (`50%–150%`), opacity, and click-through lock state across restarts, with right-click & Native GUI scale/reset/TTS controls.
+- **Win32 Per-Pixel Alpha Click-Through Desktop Mascot & First-Class 2.5D / Zero-CDN 3D VRM Multi-Model Switcher (`v0.7.4`)**: Launch a native frameless transparent desktop mascot (`OPEN-REVERIE-OVERLAY.bat`, `< 35 MB` open / `0 MB` closed, `ΔGDI == 0, ΔUSER == 0`) compositing 2.5D Live2D-style PNG layers or procedural 2D + Phase 6 `ambient_murmur` speech bubbles directly on Windows 11. Press **`Alt+Shift+L`** (or click Lock in GUI/tray/chat) to apply OS-level `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` for **100% mouse click/drag/wheel pass-through** to editors and 3D games, with automatic hover ghost-fade (`alpha 255 -> 72`). Manage multiple character profiles (2.5D folders or local `.vrm`/`.glb` files) via 1-click GUI dialogs (`GET /v1/avatar/catalog`, `POST /v1/avatar/register_source`, `0` raw OS paths exposed), keeping lightweight `layered_25d` as the `"auto"` first-class default while loading the self-contained zero-CDN WebGL2 VRM 0.x/1.0 runtime (`/v1/avatar/vrm_runtime.js`) strictly on demand and auto-downgrading `vrm_3d -> layered_25d (12 fps)` during 3D games!
+- **Hierarchical Genre Taxonomy, Micro-Shard `.aimod` Rotation & 2-Stage Pinpoint Corpus Recall (`v0.6.0`)**: Zero-GPU deterministic classifier (`ai_llm`, `gamedev_3d`, `app_web`, `system_ops`, `writing_docs`, `data_schema`, `general`) automatically splits large local + SSH corpora into compact micro-shards (`reverie.rom.<root_slug>.<genre>.<project_tag>.s<NN>.aimod`, capped at 40 files / 96K chars per shard), indexes them into SQLite FTS5 with CJK bigrams for sub-10 ms unspaced Japanese/English recall (`GET /v1/memory/recall`, `GET /v1/memory/taxonomy`), and injects scrubbed grounding directly into `/v1/chat`.
+- **Silent Text-Only Murmur Observer Mode & Activity Feedback Learning (`v0.6.0`)**: The 5th presence mode (`"murmur_observer"`) keeps proactive TTS audio and focus-stealing popups physically locked to `0` while emitting gentle 1-line text-only murmurs (`ambient_murmur`) for self-study progress and multi-PC activity transitions to Native GUI, `/avatar`, and `/hud`, learning from 1-click `[Confirm]` / `[Correct]` buttons or natural chat replies (`workflow.confirmed_activities`).
+- **Agentless SSH Read-Only Remote Self-Study & Home LAN Multi-PC Context Mesh (`v0.5.0`)**: Crawl projects on SSH-connected Windows 11 Desktop or Ubuntu machines with **zero extra remote daemons** (`ssh.exe` with `BatchMode=yes`, `ConnectTimeout=2`, stdin-fed read-only inspector, `0 bytes` remote mutation, $O(1)$ protected/cache skip, fair round-robin sampling, and C: drive `100.0 GB` hard-floor protection). Bridge read-only to `pc-monitor` (`127.0.0.1:8090`, `GET` only) and optional Bearer-authenticated `reverie-satellite` to automatically defer SSH scans whenever a remote PC is running a heavy 3D game/GPU workload (`gpu_util >= 75%`), plus drop-in local `.vrm`/`.glb` readiness metadata (`GET /v1/avatar/vrm_meta`).
+- **Silent Read-Only Self-Study & `100.0 GB` C: Drive Hard-Floor Guard (`v0.4.1`)**: Select `"silent_observer_rom"` (`Silent ROM Study`) for `0` unsolicited interruptions while `ReadOnlyCorpusLearner` incrementally crawls broad whitelisted folders (multi-project workspaces, `<USER_HOME>`, or entire drives) strictly read-only (`open(..., "rb")`, $O(1)$ auto-skip for system/credential/`AppData`/cache/`runtime` trees, fair round-robin subfolder sampling, and full secret & `<USER_HOME>` scrubbing) and `PreferenceProfiler` synthesizes non-invasive workflow habits (`0` keylogging / `0` raw clipboard) into private `.aimod` cartridges. A two-stage disk guard (`115.0 GB` `CONSOLIDATE` -> `100.0 GB` `STORAGE_FLOOR_FREEZE`) physically halts all new background writes (`0 bytes`) before C: drive free space can dip below `100.0 GB`, with 1-click Right-to-Forget controls in Native GUI Tab 3 (`Memory & Self-Study`).
+- **Zero-Browser Native Partner GUI (`v0.5.0`)**: Dark-slate `tkinter/ttk` console (`~20–30 MB` while open, **`0 MB` released immediately** when closed to system tray) with live 3-state `:18080` NPU boot progress (`engram_loading` / `paired_online` / `standalone_demo`), C: drive `100.0 GB` headroom meter, unified Local + SSH Memory Inspector (Tab 3), live Home LAN Multi-PC Mesh view (Tab 4), 1-click 2.5D `/avatar` launch, and real-time cross-synced **`日本語 ⇄ English`** switching across Native GUI, Win32 Tray, 2.5D `/avatar` Stage, and Web `/hud` via `/v1/ui/prefs` + SSE.
 - **3-Tier Brain + Async Dual-Brain (System-1 / System-2)**: Layer 0 perception & privacy, Layer 1 resident hippocampus with sentence-level streaming TTS and `P0/P1/P2` preemption (measured **`38.82 ms`** `P2 -> P0`), Layer 2 async background workers with a `TurnTakingCallbackGate`. Heavy requests get an instant NPU acknowledgement while a background worker does the research.
 - **Tunable privacy**: `cached_fast` precheck in **`0.004 ms`**, plus verbal / chat TTL unlock via `grant_temporary_unlock(scope, ttl_sec)`. Secrets are scrubbed before any long-term `.aimod` write.
 - **2.5D Avatar Stage** (`/avatar`): 50 Hz `tts_speech_chunk` (`rms_envelope_50hz` + `viseme_peaks`) lip-sync, 5 vowels, independent iris gaze, 2nd-order spring hair physics, outfit switching, built-in procedural 2D fallback, and a **12 fps power-saver** while a 3D game is in the foreground.
@@ -69,7 +76,8 @@ Autonomously generated `.aimod` files default to `"distribution_tier": "private_
 | `Alt+Shift+R` | Quick Chat |
 | `Alt+Shift+Q` | Screen Ask |
 | `Alt+Shift+X` | Barge-In / Stop TTS |
-| `Alt+Shift+A` | Open the `/avatar` Stage |
+| `Alt+Shift+A` | Show / Hide Desktop Mascot Overlay (or `/avatar` Stage) |
+| `Alt+Shift+L` | Toggle Mascot Click-Through Lock (`WS_EX_TRANSPARENT`) |
 
 ---
 
@@ -110,16 +118,20 @@ Details: [C# Game / App SDK Guide](./sdk/godot_csharp/README.md)
 | Phase 2 | `v0.2.0` | Done | Sentence-level streaming TTS, `P2 -> P0` preemption, async Dual-Brain, 1-click approved actions + rollback |
 | Phase 3 | `v0.3.0` | Done | 2.5D Avatar Stage, zero-console Win32 tray + hotkeys, incremental `BuildLogWatcher`, C# Game / App SDK |
 | Phase 3.1 | `v0.3.1` | Done | Apache-2.0 release, one-click setup, standalone demo preview, bilingual docs, public export sanitizer |
-| Phase 3.2 | `v0.3.2` | **Current** | Zero-browser dark-slate Native Partner GUI (`0 MB` closed to tray), live `:18080` NPU boot progress, cross-synced `日本語 ⇄ English` UI |
-| Phase 4 | `v0.4.0` | Planned | `silent_observer_rom`: read-only incremental knowledge / preference learning into `.aimod`, memory inspector UI |
-| Phase 5 | `v0.5.0` | Planned | Multi-PC Context Mesh over a home LAN, drop-in 3D VRM body |
+| Phase 3.2 | `v0.3.2` | Done | Zero-browser dark-slate Native Partner GUI (`0 MB` closed to tray), live `:18080` NPU boot progress, cross-synced `日本語 ⇄ English` UI |
+| Phase 4 | `v0.4.0` | Done | `silent_observer_rom` read-only incremental corpus & preference learning, C: drive `100.0 GB` `STORAGE_FLOOR_FREEZE` guard, Native GUI Memory & Self-Study Inspector with Right-to-Forget |
+| Phase 4.1 | `v0.4.1` | Done | Broad study-root registration (workspaces / `<USER_HOME>` / drive roots), $O(1)$ protected & cache subtree auto-skip, anti-bias round-robin subfolder sampling & domain profiling |
+| Phase 5 | `v0.5.0` | Done | Agentless SSH read-only remote self-study (Windows Desktop / Ubuntu), Home LAN Multi-PC Context Mesh (`pc-monitor` `:8090` + game-aware SSH deferral + `reverie-satellite`), Tab 3/4 GUI & drop-in 3D VRM readiness hook |
+| Phase 6 | `v0.6.0` | Done | Hierarchical genre taxonomy, micro-shard `.aimod` rotation, 2-stage FTS5 + CJK bigram corpus recall in `/v1/chat`, and silent text-only `murmur_observer` mode with confirmation/correction learning across Native GUI, `/avatar`, and `/hud` |
+| Phase 7 | `v0.7.4` | Done | Win32 per-pixel alpha click-through desktop mascot overlay (`WS_EX_TRANSPARENT` + `Alt+Shift+L` + hover ghost-fade + murmur bubble), multi-profile 2.5D/3D VRM switcher with stage pan/zoom/reset, dark high-contrast GUI comboboxes, fine-grained browser activity murmurs, and Engram offline fast-skip circuit breaker |
+| Phase 8 | `v0.8.0` | **Current** | End-to-end Engram TTS speech × 50 Hz 5-vowel lip-sync & reply speech bubbles across mascot/Stage/HUD, persistent TTS & game auto-mute preferences, `POST /v1/voice/stop` (`Alt+Shift+X`) instant closure, and multi-monitor safe mascot coordinate/scale/opacity/lock persistence with bottom-center scaling & GUI/context-menu controls |
 
 ---
 
 ## Documentation
 
 - [`GEMINI.md`](./GEMINI.md): project charter, tunable policies, mod safety boundaries
-- [`docs/00_MASTER_ARCHITECTURE.md`](./docs/00_MASTER_ARCHITECTURE.md): master architecture (Phase 1-5)
+- [`docs/00_MASTER_ARCHITECTURE.md`](./docs/00_MASTER_ARCHITECTURE.md): master architecture (Phase 1-7)
 - [`docs/results/PHASE1_V05_SENSORY_MVP_AUDIT.md`](./docs/results/PHASE1_V05_SENSORY_MVP_AUDIT.md): Phase 1 audit report
 - [`docs/results/PHASE2_V06_DUAL_BRAIN_AUDIT.md`](./docs/results/PHASE2_V06_DUAL_BRAIN_AUDIT.md): Phase 2 audit report
 - [`docs/results/PHASE3_AVATAR_TRAY_AND_SDK_AUDIT.md`](./docs/results/PHASE3_AVATAR_TRAY_AND_SDK_AUDIT.md): Phase 3 audit report

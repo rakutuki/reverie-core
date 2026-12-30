@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +28,7 @@ class EngramKernelClient:
         base_url: str = "http://127.0.0.1:18080",
         timeout_sec: float = 30.0,
         fast_probe_timeout_sec: float = 0.8,
+        circuit_cooldown_sec: float = 5.0,
     ) -> None:
         parsed = urllib.parse.urlparse(base_url)
         if parsed.scheme not in ("http", "https"):
@@ -33,8 +36,32 @@ class EngramKernelClient:
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = max(0.5, float(timeout_sec))
         self.fast_probe_timeout_sec = max(0.1, float(fast_probe_timeout_sec))
+        self.circuit_cooldown_sec = max(0.0, float(circuit_cooldown_sec))
         self.is_online: bool = False
+        self._circuit_lock = threading.Lock()
+        self._circuit_open_until: float = 0.0
+        self._circuit_last_error: str = ""
+        self._circuit_skipped_count: int = 0
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @property
+    def is_circuit_open(self) -> bool:
+        """オフライン高速スキップ用のサーキットブレーカーが開いているかを返す。"""
+        with self._circuit_lock:
+            return time.monotonic() < self._circuit_open_until
+
+    def reset_circuit(self) -> None:
+        """サーキットブレーカーのクールダウンを即時解除する。"""
+        with self._circuit_lock:
+            self._circuit_open_until = 0.0
+            self._circuit_last_error = ""
+
+    def _trip_circuit(self, error_text: str) -> None:
+        if self.circuit_cooldown_sec <= 0.0:
+            return
+        with self._circuit_lock:
+            self._circuit_open_until = time.monotonic() + self.circuit_cooldown_sec
+            self._circuit_last_error = str(error_text or "offline_degraded")
 
     def _build_url(self, path: str, query: dict[str, Any] | None = None) -> str:
         url = f"{self.base_url}{path}"
@@ -52,7 +79,24 @@ class EngramKernelClient:
         query: dict[str, Any] | None = None,
         priority: str | None = None,
         timeout_sec: float | None = None,
+        bypass_circuit: bool = False,
     ) -> dict[str, Any]:
+        if not bypass_circuit and self.circuit_cooldown_sec > 0.0:
+            now = time.monotonic()
+            with self._circuit_lock:
+                if now < self._circuit_open_until:
+                    self._circuit_skipped_count += 1
+                    retry_after = round(max(0.0, self._circuit_open_until - now), 3)
+                    last_err = self._circuit_last_error or "engram_circuit_open"
+                    self.is_online = False
+                    return {
+                        "status": "offline_degraded",
+                        "offline_degraded": True,
+                        "circuit_open": True,
+                        "retry_after_sec": retry_after,
+                        "error": last_err,
+                    }
+
         url = self._build_url(path, query=query)
         headers: dict[str, str] = {"Accept": "application/json"}
         body_payload = dict(payload) if payload is not None else None
@@ -73,6 +117,7 @@ class EngramKernelClient:
             with self._opener.open(req, timeout=eff_timeout) as resp:
                 raw_bytes = resp.read()
                 self.is_online = True
+                self.reset_circuit()
                 if not raw_bytes:
                     return {"status": "ok", "http_status": int(resp.status)}
                 text = raw_bytes.decode("utf-8", errors="replace")
@@ -85,6 +130,7 @@ class EngramKernelClient:
                 return {"status": "ok", "data": parsed, "http_status": int(resp.status)}
         except urllib.error.HTTPError as exc:
             self.is_online = True
+            self.reset_circuit()
             try:
                 body = exc.read().decode("utf-8", errors="replace")
             except Exception:
@@ -115,6 +161,7 @@ class EngramKernelClient:
             http.client.HTTPException,
         ) as exc:
             self.is_online = False
+            self._trip_circuit(str(exc))
             return {
                 "status": "offline_degraded",
                 "offline_degraded": True,
@@ -123,17 +170,21 @@ class EngramKernelClient:
 
     # --- ヘルス・ステータス ---
 
-    def health(self, timeout_sec: float | None = None) -> dict[str, Any]:
+    def health(self, timeout_sec: float | None = None, *, force: bool = False) -> dict[str, Any]:
         eff_timeout = self.fast_probe_timeout_sec if timeout_sec is None else timeout_sec
-        return self._request("GET", "/health", timeout_sec=eff_timeout)
+        return self._request("GET", "/health", timeout_sec=eff_timeout, bypass_circuit=bool(force))
 
-    def status(self, timeout_sec: float | None = None) -> dict[str, Any]:
+    def status(self, timeout_sec: float | None = None, *, force: bool = False) -> dict[str, Any]:
         eff_timeout = self.fast_probe_timeout_sec if timeout_sec is None else timeout_sec
-        return self._request("GET", "/v1/status", timeout_sec=eff_timeout)
+        return self._request("GET", "/v1/status", timeout_sec=eff_timeout, bypass_circuit=bool(force))
 
-    def scheduler_status(self, timeout_sec: float | None = None) -> dict[str, Any]:
+    def scheduler_status(
+        self, timeout_sec: float | None = None, *, force: bool = False
+    ) -> dict[str, Any]:
         eff_timeout = self.fast_probe_timeout_sec if timeout_sec is None else timeout_sec
-        return self._request("GET", "/v1/scheduler/status", timeout_sec=eff_timeout)
+        return self._request(
+            "GET", "/v1/scheduler/status", timeout_sec=eff_timeout, bypass_circuit=bool(force)
+        )
 
     # --- 対話・推論 ---
 
@@ -170,6 +221,7 @@ class EngramKernelClient:
             payload=body,
             priority=priority,
             timeout_sec=timeout_sec,
+            bypass_circuit=True,
         )
 
     # --- Mod Shelf / マウント / 2-Slot 制御 / コンパイル ---
@@ -295,7 +347,7 @@ class EngramKernelClient:
         body.update(extra)
         if "voice_hint" in body:
             body["voice_hint"] = sanitize_voice_hint(body["voice_hint"])
-        return self._request("POST", "/v1/translate", payload=body, priority=priority)
+        return self._request("POST", "/v1/translate", payload=body, priority=priority, bypass_circuit=True)
 
     def translate_session(
         self,
@@ -441,7 +493,9 @@ class EngramKernelClient:
         body.update(extra)
         if "voice_hint" in body:
             body["voice_hint"] = sanitize_voice_hint(body["voice_hint"])
-        return self._request("POST", "/v1/perception/translate_query", payload=body, priority=priority)
+        return self._request(
+            "POST", "/v1/perception/translate_query", payload=body, priority=priority, bypass_circuit=True
+        )
 
     # --- HUD バス ---
 
@@ -491,7 +545,7 @@ class EngramKernelClient:
             "voice_hint": sanitize_voice_hint(voice_hint),
             "rate": int(rate),
         }
-        return self._request("POST", "/v1/voice/tts/speak", payload=body)
+        return self._request("POST", "/v1/voice/tts/speak", payload=body, bypass_circuit=True)
 
     def voice_speak_stream(
         self,
@@ -543,13 +597,14 @@ class EngramKernelClient:
             payload=body,
             priority=priority,
             timeout_sec=timeout_sec,
+            bypass_circuit=True,
         )
 
     def voice_tts_stop(self, muted: bool | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if muted is not None:
             body["muted"] = bool(muted)
-        return self._request("POST", "/v1/voice/tts/stop", payload=body)
+        return self._request("POST", "/v1/voice/tts/stop", payload=body, bypass_circuit=True)
 
     def voice_duplex_step(
         self,

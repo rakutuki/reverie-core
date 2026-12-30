@@ -7,6 +7,8 @@ consolidation, and sandboxed managed Mod governance using Python stdlib + psutil
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import json
 import math
@@ -33,6 +35,8 @@ from reverie.agency.dual_brain import (
     is_job_status_query,
 )
 from reverie.agency.focus_fsm import (
+    DEEP_FLOW,
+    IDLE_REVERIE,
     IMMERSIVE_LOCK,
     MICRO_PAUSE,
     PRIVACY_SHIELD,
@@ -40,13 +44,37 @@ from reverie.agency.focus_fsm import (
 )
 from reverie.agency.proactive_gate import AdaptivePresenceEngine, ProposalCandidate
 from reverie.avatar.avatar_service import AvatarAssetSecurityError, AvatarService
+from reverie.avatar.lipsync_synth import synthesize_text_lipsync_50hz
+from reverie.gui import launch_avatar_window, spawn_mascot_overlay
+from reverie.overlay.win32_overlay import OverlayConfig, load_overlay_config, save_overlay_config
 from reverie.config import FORBIDDEN_LOCAL_PORT, PolicyConfig, ReverieConfig
 from reverie.memory.context_prewarmer import ContextPreWarmer
+from reverie.memory.corpus_taxonomy import CorpusRecallRouter
 from reverie.memory.engram_client import EngramKernelClient
 from reverie.memory.episodes_db import EpisodesDB
 from reverie.memory.mod_governor import ModGovernanceViolationError, ModGovernor
+from reverie.memory.preference_profiler import PreferenceProfiler
+from reverie.memory.rom_corpus_learner import ReadOnlyCorpusLearner, scrub_text_and_home
+from reverie.memory.self_study_config import (
+    SELF_STUDY_FILENAME,
+    SelfStudyConfig,
+    SelfStudyConfigError,
+    parse_self_study_instruction,
+)
 from reverie.memory.sleep_consolidator import SleepConsolidator
+from reverie.memory.ssh_remote_learner import SshRemoteCorpusLearner
 from reverie.senses.log_watcher import BuildLogWatcher, LogWatcherSecurityError
+from reverie.senses.multi_pc_mesh import (
+    MULTI_PC_MESH_FILENAME,
+    MultiPcMeshConfig,
+    MultiPcMeshConfigError,
+    PcMonitorHubBridge,
+    is_allowed_satellite_peer,
+)
+from reverie.senses.murmur_engine import (
+    AmbientMurmurEngine,
+    parse_murmur_feedback_instruction,
+)
 from reverie.senses.privacy_filter import PrivacyFilter, scrub_sensitive_text
 from reverie.senses.system_telemetry import SystemTelemetry
 from reverie.senses.win32_probe import Win32Probe
@@ -60,8 +88,21 @@ from reverie.sensory.voice_hud_relay import VoiceHudRelay
 from reverie.ui_i18n import load_ui_prefs, save_ui_prefs
 
 _MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024  # 8 MiB
+_MAX_SATELLITE_BODY_BYTES = 16 * 1024  # 16 KiB
+_MIN_SATELLITE_TOKEN_LEN = 24
 _UI_HUD_PATH = Path(__file__).resolve().parent / "ui_hud.html"
 _UI_AVATAR_PATH = Path(__file__).resolve().parent / "ui_avatar.html"
+_VRM_RUNTIME_JS_PATH = Path(__file__).resolve().parent / "vrm_webgl_lite.js"
+_MESH_STATUS_KEYWORDS = (
+    "デスクトップ",
+    "desktop",
+    "ubuntu",
+    "マルチpc",
+    "multi-pc",
+    "別pc",
+    "他のpc",
+    "gpu",
+)
 
 
 def _is_loopback_address(addr: str) -> bool:
@@ -87,18 +128,27 @@ def _is_loopback_address(addr: str) -> bool:
 
 
 def is_loopback_client(client_ip: str, headers: Any = None) -> bool:
-    """Strictly verify loopback socket peer, forwarding headers, Host, Origin, and Sec-Fetch-Site."""
+    """Strictly verify loopback socket peer, all forwarding headers, Host, Origin, and Sec-Fetch-Site."""
     if not _is_loopback_address(client_ip):
         return False
     if headers is not None and hasattr(headers, "get"):
-        xff = headers.get("X-Forwarded-For")
-        if xff:
-            for part in str(xff).split(","):
+        get_all = getattr(headers, "get_all", None)
+        xff_list = (
+            [str(v) for v in (get_all("X-Forwarded-For") or []) if v]
+            if callable(get_all)
+            else ([str(headers.get("X-Forwarded-For"))] if headers.get("X-Forwarded-For") else [])
+        )
+        for xff in xff_list:
+            for part in xff.split(","):
                 if not _is_loopback_address(part):
                     return False
-        forwarded = headers.get("Forwarded")
-        if forwarded:
-            for seg in str(forwarded).split(","):
+        fwd_list = (
+            [str(v) for v in (get_all("Forwarded") or []) if v]
+            if callable(get_all)
+            else ([str(headers.get("Forwarded"))] if headers.get("Forwarded") else [])
+        )
+        for forwarded in fwd_list:
+            for seg in forwarded.split(","):
                 for kv in seg.split(";"):
                     kv_s = kv.strip()
                     if kv_s.lower().startswith("for="):
@@ -251,12 +301,19 @@ class ReverieDaemon:
         self.probe = Win32Probe()
         self.privacy = PrivacyFilter(self.policy)
         self.workspace_detector = WorkspaceDetector(config.workspace_roots)
+        self_study_path = config.runtime_dir / SELF_STUDY_FILENAME
+        self.self_study_config = SelfStudyConfig.load(
+            self_study_path,
+            runtime_dir=config.runtime_dir,
+        )
         self.telemetry = SystemTelemetry(
             managed_mods_dir=config.managed_mods_dir,
             vault_budget_mb=config.managed_vault_budget_mb,
             disk_green_gb=config.disk_green_gb,
             disk_yellow_gb=config.disk_yellow_gb,
         )
+        if bool(getattr(config, "enable_c_drive_floor_by_default", False)) or self_study_path.is_file():
+            self._sync_telemetry_from_self_study()
         self.db = EpisodesDB(config.episodes_db_path)
         self.fsm = UserFocusFSM()
         self.presence = AdaptivePresenceEngine(self.policy, self.db)
@@ -277,7 +334,48 @@ class ReverieDaemon:
             governor=self.governor,
             runtime_dir=config.runtime_dir,
             managed_mods_dir=config.managed_mods_dir,
+            telemetry=self.telemetry,
         )
+        self.rom_learner = ReadOnlyCorpusLearner(
+            config=self.self_study_config,
+            db=self.db,
+            engram=self.engram,
+            governor=self.governor,
+            telemetry=self.telemetry,
+            runtime_dir=config.runtime_dir,
+            managed_mods_dir=config.managed_mods_dir,
+        )
+        mesh_path = config.runtime_dir / MULTI_PC_MESH_FILENAME
+        self.multi_pc_mesh_config = MultiPcMeshConfig.load(mesh_path)
+        self.multi_pc_mesh = PcMonitorHubBridge(
+            self.multi_pc_mesh_config,
+            privacy_filter=self.privacy,
+            timeout_sec=0.6,
+        )
+        self.ssh_learner = SshRemoteCorpusLearner(
+            config=self.self_study_config,
+            db=self.db,
+            engram=self.engram,
+            governor=self.governor,
+            telemetry=self.telemetry,
+            runtime_dir=config.runtime_dir,
+            managed_mods_dir=config.managed_mods_dir,
+            multi_pc_mesh=self.multi_pc_mesh,
+            corpus_lock=self.rom_learner.corpus_lock,
+        )
+        self.preference_profiler = PreferenceProfiler(
+            db=self.db,
+            engram=self.engram,
+            governor=self.governor,
+            telemetry=self.telemetry,
+            runtime_dir=config.runtime_dir,
+            managed_mods_dir=config.managed_mods_dir,
+            rom_learner=self.rom_learner,
+            ssh_learner=self.ssh_learner,
+            multi_pc_mesh=self.multi_pc_mesh,
+        )
+        self._last_self_study_mono: float = 0.0
+        self._self_study_min_interval_sec: float = 60.0
         self.glossary = GlossaryCurator(
             engram=self.engram,
             governor=self.governor,
@@ -285,6 +383,21 @@ class ReverieDaemon:
             db=self.db,
         )
         self.event_bus = EventBus(history_limit=120)
+        self.corpus_recall = CorpusRecallRouter(
+            db=self.db,
+            engram=self.engram,
+            managed_mods_dir=config.managed_mods_dir,
+        )
+        self.murmur_engine = AmbientMurmurEngine(
+            policy=self.policy,
+            db=self.db,
+            privacy=self.privacy,
+            event_bus=self.event_bus,
+            telemetry=self.telemetry,
+            multi_pc_mesh=self.multi_pc_mesh,
+            preference_profiler=self.preference_profiler,
+            get_lang_cb=lambda: str(load_ui_prefs(self.config.runtime_dir).get("lang") or "ja"),
+        )
         self.screen_bridge = ScreenQueryBridge(
             policy=self.policy,
             probe=self.probe,
@@ -342,6 +455,9 @@ class ReverieDaemon:
         self._last_engram_status: dict[str, Any] | None = None
         self._log_error_count: int = 0
         self._asset_semaphore = threading.BoundedSemaphore(4)
+        self._overlay_lock = threading.RLock()
+        self._overlay_config: OverlayConfig = load_overlay_config(config.runtime_dir)
+        self._overlay_proc: Any = None
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -364,6 +480,90 @@ class ReverieDaemon:
     def base_url(self) -> str:
         return f"http://{self._bound_host}:{self._bound_port}"
 
+    def _sync_telemetry_from_self_study(self) -> None:
+        """Synchronize SystemTelemetry limits from the active SelfStudyConfig."""
+        self.telemetry.configure_limits(
+            vault_budget_mb=self.self_study_config.vault_budget_mb,
+            disk_green_gb=max(
+                self.config.disk_green_gb,
+                self.self_study_config.disk_consolidate_free_gb,
+            ),
+            disk_hard_floor_gb=self.self_study_config.disk_min_free_gb,
+            enforce_c_drive_floor=self.self_study_config.enforce_c_drive_floor,
+        )
+
+    def get_self_study_status(self) -> dict[str, Any]:
+        """Return self-study configuration, telemetry, index counts, taxonomy, and local/SSH learner summary."""
+        counts = self.db.count_corpus_files_by_root()
+        ssh_summary = self.ssh_learner.get_status_summary()
+        taxonomy = self.db.get_corpus_taxonomy_summary()
+        return {
+            "status": "ok",
+            "config": self.self_study_config.snapshot(),
+            "telemetry": self.telemetry.sample().to_dict(),
+            "indexed_files_by_root": counts,
+            "total_indexed_files": int(sum(counts.values())),
+            "taxonomy": taxonomy,
+            "last_scan_result": self.rom_learner.last_scan_result,
+            "last_ssh_scan_result": self.ssh_learner.last_scan_result,
+            "learner": self.rom_learner.get_status_summary(),
+            "ssh_learner": ssh_summary,
+            "remote_ssh_roots": ssh_summary["roots"],
+        }
+
+    def _emit_study_murmurs(
+        self,
+        local_scan: dict[str, Any] | None,
+        ssh_scan: dict[str, Any] | None,
+        *,
+        emit_murmur: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Emit silent text-only study progress murmurs when local/SSH scans indexed new files."""
+        emitted: list[dict[str, Any]] = []
+        total_indexed = int(sum(self.db.count_corpus_files_by_root().values()))
+        if isinstance(local_scan, dict) and int(local_scan.get("processed_files") or 0) > 0:
+            m = self.murmur_engine.on_study_scan_completed(
+                source="local",
+                processed_files=int(local_scan.get("processed_files") or 0),
+                total_indexed_files=total_indexed,
+                genres_touched=local_scan.get("genres_touched"),
+                shards_updated=local_scan.get("shards_updated"),
+                emit_murmur=emit_murmur,
+            )
+            if m is not None:
+                emitted.append(m)
+        if isinstance(ssh_scan, dict) and int(ssh_scan.get("processed_files") or 0) > 0:
+            root_results = ssh_scan.get("root_results") or []
+            any_root_emitted = False
+            for r_res in root_results:
+                if not isinstance(r_res, dict) or int(r_res.get("processed_files") or 0) <= 0:
+                    continue
+                m = self.murmur_engine.on_study_scan_completed(
+                    source="ssh",
+                    processed_files=int(r_res.get("processed_files") or 0),
+                    total_indexed_files=total_indexed,
+                    genres_touched=r_res.get("genres_touched") or ssh_scan.get("genres_touched"),
+                    shards_updated=r_res.get("shards_updated") or ssh_scan.get("shards_updated"),
+                    alias=str(r_res.get("alias") or ""),
+                    linked_mesh_node=str(r_res.get("linked_mesh_node") or ""),
+                    emit_murmur=emit_murmur,
+                )
+                if m is not None:
+                    emitted.append(m)
+                    any_root_emitted = True
+            if not any_root_emitted:
+                m = self.murmur_engine.on_study_scan_completed(
+                    source="ssh",
+                    processed_files=int(ssh_scan.get("processed_files") or 0),
+                    total_indexed_files=total_indexed,
+                    genres_touched=ssh_scan.get("genres_touched"),
+                    shards_updated=ssh_scan.get("shards_updated"),
+                    emit_murmur=emit_murmur,
+                )
+                if m is not None:
+                    emitted.append(m)
+        return emitted
+
     def start(self) -> tuple[str, int]:
         """Start the HTTP/SSE server, optional upstream SSE relay, and optional sense loop."""
         with self._lock:
@@ -374,11 +574,20 @@ class ReverieDaemon:
 
             self._stop_event.clear()
             handler_cls = self._build_handler_class()
+            allow_sat, sat_tok = self.multi_pc_mesh_config.get_satellite_auth_state()
+            bind_host = self.config.host
+            if (
+                bind_host == "127.0.0.1"
+                and self.config.port != 0
+                and allow_sat
+                and len(sat_tok) >= _MIN_SATELLITE_TOKEN_LEN
+            ):
+                bind_host = "0.0.0.0"
             self._httpd = _ReverieThreadingHTTPServer(
-                (self.config.host, self.config.port), handler_cls
+                (bind_host, self.config.port), handler_cls
             )
             host, port = self._httpd.server_address[:2]
-            self._bound_host = str(host)
+            self._bound_host = "127.0.0.1" if str(host) in ("0.0.0.0", "") else str(host)
             self._bound_port = int(port)
             self._started_at = time.time()
 
@@ -414,6 +623,11 @@ class ReverieDaemon:
             self.voice_relay.close()
         except Exception:
             pass
+        try:
+            self.event_bus.publish("overlay_shutdown", {"reason": "daemon_stop"})
+        except Exception:
+            pass
+        self._terminate_overlay_process()
         try:
             self.event_bus.close_all()
         except Exception:
@@ -581,6 +795,59 @@ class ReverieDaemon:
             focus_state=focus_state,
         )
 
+        # Throttled background read-only self-study slice
+        self_study_slice: dict[str, Any] | None = None
+        study_eligible = (
+            self.policy.presence_mode in ("silent_observer_rom", "murmur_observer")
+            or (
+                self.self_study_config.enabled
+                and self.self_study_config.auto_study_on_idle
+                and focus_state == IDLE_REVERIE
+            )
+        )
+        game_active = bool(
+            ((self._last_engram_status or {}).get("auto_game") or {}).get("game_active")
+        )
+        if (
+            study_eligible
+            and focus_state != IMMERSIVE_LOCK
+            and not game_active
+            and (now_mono - self._last_self_study_mono) >= self._self_study_min_interval_sec
+            and (self.self_study_config.study_roots or self.self_study_config.remote_ssh_roots)
+            and not self.telemetry.sample().storage_freeze_active
+        ):
+            self._last_self_study_mono = now_mono
+            try:
+                scan_slice = self.rom_learner.scan_once() if self.self_study_config.study_roots else None
+                ssh_slice = None
+                if self.self_study_config.remote_ssh_roots:
+                    if self.multi_pc_mesh_config.enabled and self.multi_pc_mesh_config.pc_monitor_url:
+                        self.multi_pc_mesh.poll_once(force=False)
+                    ssh_slice = self.ssh_learner.scan_once(force=False)
+                prof_slice = self.preference_profiler.refresh_profile(crystallize_mod=False)
+                study_murmurs = self._emit_study_murmurs(scan_slice, ssh_slice)
+                self_study_slice = {
+                    "scan": scan_slice,
+                    "ssh_scan": ssh_slice,
+                    "profile": prof_slice,
+                    "murmurs": study_murmurs,
+                }
+            except Exception:
+                self_study_slice = None
+
+        # Silent text-only activity observation murmur (murmur_observer mode)
+        activity_murmur: dict[str, Any] | None = None
+        if self.policy.presence_mode == "murmur_observer":
+            try:
+                activity_murmur = self.murmur_engine.evaluate_activity_transition(
+                    probe_snapshot=snap,
+                    active_project=self.active_project,
+                    focus_state=focus_state,
+                    force=False,
+                )
+            except Exception:
+                activity_murmur = None
+
         return {
             "status": "ok",
             "focus_state": focus_state,
@@ -596,6 +863,8 @@ class ReverieDaemon:
             "log_errors": log_scan["errors"],
             "log_error_actions": log_scan["proposed_actions"],
             "log_error_proposal": log_scan["proposal"],
+            "self_study": self_study_slice,
+            "activity_murmur": activity_murmur,
         }
 
     def attach_tray_supervisor(self, tray: Any) -> None:
@@ -648,6 +917,218 @@ class ReverieDaemon:
         self._last_power_saver_active = ps_active
         return state
 
+    def get_avatar_catalog(self, engram_status: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return multi-profile avatar catalog without exposing raw OS filesystem paths."""
+        if engram_status is None:
+            engram_status = self.engram.status()
+        self._last_engram_status = engram_status if isinstance(engram_status, dict) else None
+        return self.avatar.get_catalog(
+            focus_state=self.fsm.current_state,
+            engram_status=self._last_engram_status,
+        )
+
+    def _broadcast_avatar_updated(self, state: dict[str, Any], catalog: dict[str, Any]) -> None:
+        payload = {
+            "mode": state.get("mode"),
+            "active_profile": catalog.get("active_profile"),
+            "resolved_profile": catalog.get("resolved_profile"),
+            "render_mode": catalog.get("render_mode"),
+            "effective_mode": catalog.get("effective_mode"),
+            "config": state.get("config"),
+            "power_saver_active": state.get("power_saver_active"),
+            "power_state": state.get("power_state"),
+        }
+        self.event_bus.publish("avatar_config_updated", payload)
+        self.event_bus.publish("avatar_state_change", payload)
+
+    def _overlay_proc_status(self) -> tuple[bool, int | None]:
+        with self._overlay_lock:
+            proc = self._overlay_proc
+            if proc is not None:
+                if proc.poll() is None:
+                    return True, int(proc.pid)
+                self._overlay_proc = None
+            return False, None
+
+    def _terminate_overlay_process(self, *, grace_sec: float = 0.25) -> None:
+        with self._overlay_lock:
+            proc = self._overlay_proc
+            self._overlay_proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and grace_sec > 0.0:
+                try:
+                    proc.wait(timeout=grace_sec)
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def get_overlay_status(self) -> dict[str, Any]:
+        """Return Win32 desktop mascot overlay status (zero raw filesystem paths)."""
+        running, pid = self._overlay_proc_status()
+        with self._overlay_lock:
+            cfg_dict = self._overlay_config.to_dict()
+        av_state = self.avatar.get_state(
+            focus_state=self.fsm.current_state,
+            engram_status=self._last_engram_status,
+            hotkeys=self._get_hotkeys_status(),
+        )
+        return {
+            "status": "ok",
+            "running": running,
+            "pid": pid,
+            "config": cfg_dict,
+            "effective_avatar_mode": str(av_state.get("mode") or "procedural_2d"),
+        }
+
+    def update_overlay_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Validate, persist, and broadcast overlay config updates."""
+        if not isinstance(patch, dict):
+            raise ValueError("overlay config patch must be a JSON object")
+        allowed = {"enabled", "locked", "x", "y", "scale", "opacity", "hover_fade_when_locked"}
+        unknown = set(patch) - allowed
+        if unknown:
+            raise ValueError(f"Unknown overlay config key(s): {sorted(unknown)}")
+        with self._overlay_lock:
+            merged = self._overlay_config.to_dict()
+            for k, v in patch.items():
+                if k in ("enabled", "locked", "hover_fade_when_locked"):
+                    if not isinstance(v, bool):
+                        raise ValueError(f"{k} must be a bool")
+                    merged[k] = v
+                elif k in ("x", "y"):
+                    if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+                        raise ValueError(f"{k} must be an int or null")
+                    merged[k] = v
+                elif k in ("scale", "opacity"):
+                    if not isinstance(v, (int, float)) or isinstance(v, bool):
+                        raise ValueError(f"{k} must be a number")
+                    merged[k] = float(v)
+            self._overlay_config = save_overlay_config(merged, self.config.runtime_dir)
+        status = self.get_overlay_status()
+        self.event_bus.publish(
+            "overlay_state_updated",
+            {
+                "config": status["config"],
+                "running": status["running"],
+                "pid": status["pid"],
+                "effective_avatar_mode": status["effective_avatar_mode"],
+            },
+        )
+        return status
+
+    def handle_overlay_action(self, action: str, *, spawn_process: bool = True) -> dict[str, Any]:
+        """Handle overlay lifecycle, click-through lock, and position/scale reset actions."""
+        act = str(action or "").strip().lower()
+        if act not in ("open", "close", "toggle", "lock", "unlock", "toggle_lock", "reset"):
+            raise ValueError(
+                f"Invalid overlay action {action!r}; expected open|close|toggle|lock|unlock|toggle_lock|reset"
+            )
+        running, _pid = self._overlay_proc_status()
+        if act == "toggle":
+            with self._overlay_lock:
+                act = "close" if (running or self._overlay_config.enabled) else "open"
+
+        launched_mode: str | None = None
+        reset_position = False
+        if act == "reset":
+            with self._overlay_lock:
+                merged = self._overlay_config.to_dict()
+                merged["x"] = None
+                merged["y"] = None
+                merged["scale"] = 1.0
+                self._overlay_config = save_overlay_config(merged, self.config.runtime_dir)
+                reset_position = True
+        elif act in ("lock", "unlock", "toggle_lock"):
+            with self._overlay_lock:
+                cur_locked = bool(self._overlay_config.locked)
+                new_locked = True if act == "lock" else (False if act == "unlock" else (not cur_locked))
+                merged = self._overlay_config.to_dict()
+                merged["locked"] = new_locked
+                self._overlay_config = save_overlay_config(merged, self.config.runtime_dir)
+        elif act == "open":
+            with self._overlay_lock:
+                merged = self._overlay_config.to_dict()
+                merged["enabled"] = True
+                self._overlay_config = save_overlay_config(merged, self.config.runtime_dir)
+                locked_now = bool(self._overlay_config.locked)
+            av_mode = str(
+                self.avatar.get_state(
+                    focus_state=self.fsm.current_state,
+                    engram_status=self._last_engram_status,
+                ).get("mode")
+                or "procedural_2d"
+            )
+            if spawn_process and not self._stop_event.is_set():
+                if av_mode == "vrm_3d":
+                    raw_launch = launch_avatar_window(f"{self.base_url}/avatar?overlay=1")
+                    launched_mode = raw_launch.split(":", 1)[0] if isinstance(raw_launch, str) else "browser"
+                elif not running:
+                    proc = spawn_mascot_overlay(
+                        host=self._bound_host,
+                        port=self._bound_port,
+                        runtime_dir=self.config.runtime_dir,
+                        locked=locked_now,
+                    )
+                    if proc is not None:
+                        orphan = False
+                        with self._overlay_lock:
+                            if self._stop_event.is_set() or (
+                                self._overlay_proc is not None and self._overlay_proc.poll() is None
+                            ):
+                                orphan = True
+                            else:
+                                self._overlay_proc = proc
+                                launched_mode = "win32_overlay"
+                        if orphan:
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=0.5)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                    proc.wait(timeout=0.5)
+                                except Exception:
+                                    pass
+        elif act == "close":
+            with self._overlay_lock:
+                merged = self._overlay_config.to_dict()
+                merged["enabled"] = False
+                self._overlay_config = save_overlay_config(merged, self.config.runtime_dir)
+            self.event_bus.publish("overlay_shutdown", {"reason": "user_close"})
+            self._terminate_overlay_process()
+
+        status = self.get_overlay_status()
+        status["action"] = act
+        if launched_mode is not None:
+            status["launched"] = launched_mode
+        self.event_bus.publish(
+            "overlay_state_updated",
+            {
+                "action": act,
+                "locked": bool(status["config"]["locked"]),
+                "enabled": bool(status["config"]["enabled"]),
+                "reset_position": reset_position,
+                "config": status["config"],
+                "running": status["running"],
+                "pid": status["pid"],
+                "effective_avatar_mode": status["effective_avatar_mode"],
+            },
+        )
+        return status
+
     def scan_watched_logs_now(
         self,
         *,
@@ -660,6 +1141,8 @@ class ReverieDaemon:
             return {"errors": [], "proposed_actions": [], "proposal": None}
 
         self._log_error_count += len(errors)
+        if self.policy.presence_mode in ("silent_observer_rom", "murmur_observer"):
+            return {"errors": errors, "proposed_actions": [], "proposal": None}
         first = errors[0]
         eff_focus = focus_state or self.fsm.current_state
         eff_exe = app_exe or self.probe.get_cached_window_snapshot().foreground_exe or "build"
@@ -770,7 +1253,7 @@ class ReverieDaemon:
     def get_status(self) -> dict[str, Any]:
         """Return aggregated daemon status, telemetry, policy, and :18080 status."""
         probe_timeout = min(0.16, float(self.engram.fast_probe_timeout_sec))
-        engram_status = self.engram.status(timeout_sec=probe_timeout)
+        engram_status = self.engram.status(timeout_sec=probe_timeout, force=True)
         self._last_engram_status = engram_status if isinstance(engram_status, dict) else None
         brain_link = self._classify_brain_link(self._last_engram_status)
         brain_link_state = brain_link["brain_link_state"]
@@ -800,6 +1283,7 @@ class ReverieDaemon:
             hotkeys=self._get_hotkeys_status(),
         )
         ui_prefs = load_ui_prefs(self.config.runtime_dir)
+        mesh_snap = self.multi_pc_mesh.get_status(refresh=False)
         return {
             "status": "ok",
             "version": REVERIE_VERSION,
@@ -819,9 +1303,24 @@ class ReverieDaemon:
             "scheduler": scheduler_snap,
             "mounted_mods": mounted_mods,
             "telemetry": tele,
+            "self_study": {
+                "enabled": self.self_study_config.enabled,
+                "study_root_count": len(self.self_study_config.study_roots),
+                "remote_ssh_root_count": len(self.self_study_config.remote_ssh_roots),
+                "disk_min_free_gb": self.self_study_config.disk_min_free_gb,
+                "storage_freeze_active": bool(tele.get("storage_freeze_active", False)),
+            },
+            "mesh": {
+                "enabled": bool(mesh_snap.get("enabled")),
+                "hub_online": bool(mesh_snap.get("hub_online")),
+                "online_nodes": list(mesh_snap.get("online_nodes") or []),
+                "node_count": len(mesh_snap.get("nodes") or {}),
+            },
             "avatar": {
                 "mode": avatar_state.get("mode"),
                 "outfit": (avatar_state.get("config") or {}).get("outfit"),
+                "headdress": bool((avatar_state.get("config") or {}).get("headdress", True)),
+                "choker": bool((avatar_state.get("config") or {}).get("choker", True)),
                 "power_saver_active": bool(avatar_state.get("power_saver_active")),
             },
             "watched_logs_count": len(self.log_watcher.list_watched_logs()),
@@ -937,13 +1436,515 @@ class ReverieDaemon:
             "audio_meta": audio_meta,
         }
 
+    def _is_active_game(self, focus_state: str | None = None) -> bool:
+        """Return True if local focus or multi-PC mesh indicates an active fullscreen/3D game."""
+        eff_focus = str(focus_state or self.fsm.current_state or "")
+        if eff_focus == IMMERSIVE_LOCK:
+            return True
+        try:
+            snap = self.probe.get_cached_window_snapshot()
+            if getattr(snap, "is_fullscreen_or_busy", False):
+                return True
+        except Exception:
+            pass
+        if isinstance(self._last_engram_status, dict):
+            auto_game = self._last_engram_status.get("auto_game")
+            if isinstance(auto_game, dict) and bool(auto_game.get("auto_switched_active")):
+                return True
+        try:
+            mesh_snap = self.multi_pc_mesh.get_status(refresh=False)
+            nodes = mesh_snap.get("nodes") if isinstance(mesh_snap, dict) else None
+            if isinstance(nodes, dict):
+                for nd in nodes.values():
+                    if not isinstance(nd, dict):
+                        continue
+                    if bool(nd.get("game_active") or nd.get("is_gaming") or nd.get("active_game")):
+                        return True
+                    act_str = str(nd.get("activity") or nd.get("activity_state") or "").lower()
+                    if act_str in ("gaming", "game", "in_game"):
+                        return True
+        except Exception:
+            pass
+        return False
+
+    def _is_game_or_deep_focus_active(self, focus_state: str | None = None) -> bool:
+        """Return True if active gaming or DEEP_FLOW focus is detected (used for proactive mute)."""
+        eff_focus = str(focus_state or self.fsm.current_state or "")
+        if eff_focus == DEEP_FLOW:
+            return True
+        return self._is_active_game(focus_state)
+
+    def _resolve_tts_policy(
+        self,
+        *,
+        explicit_play_audio: bool | None = None,
+        focus_state: str | None = None,
+        proactive: bool = False,
+    ) -> tuple[bool, bool, str]:
+        """Resolve `(should_call_engram_tts, play_audio, reason)` from persistent prefs & presence mode."""
+        prefs = load_ui_prefs(self.config.runtime_dir)
+        tts_enabled = bool(prefs.get("tts_voice_enabled", True))
+        auto_mute_game = bool(prefs.get("auto_mute_tts_in_game", True))
+        mode = str(self.policy.presence_mode or "adaptive_learned")
+        allow_os = bool(getattr(self.config, "allow_os_audio_playback", True))
+
+        if proactive:
+            if mode == "silent_observer_rom":
+                return (False, False, "silent_observer_rom")
+            if mode == "murmur_observer":
+                return (False, False, "murmur_observer")
+            if mode == "strict_silence":
+                return (False, False, "strict_silence")
+            if not tts_enabled:
+                return (False, False, "tts_disabled")
+            if auto_mute_game and self._is_game_or_deep_focus_active(focus_state):
+                return (False, False, "auto_muted_in_game")
+            return (True, allow_os, "proactive_tts")
+
+        if explicit_play_audio is not None:
+            if not explicit_play_audio:
+                return (False, False, "explicit_silent")
+            return (True, allow_os, "explicit_play_audio")
+
+        if mode == "silent_observer_rom":
+            return (False, False, "silent_observer_rom")
+        if mode == "murmur_observer":
+            return (False, False, "murmur_observer")
+        if not tts_enabled:
+            return (False, False, "tts_disabled")
+        if auto_mute_game and self._is_active_game(focus_state):
+            return (False, False, "auto_muted_in_game")
+        return (True, allow_os, "policy_tts_enabled")
+
+    def _emit_silent_lipsync_chunk(
+        self,
+        text: str,
+        *,
+        emotion: str = "gentle",
+        utterance_id: str | None = None,
+        reason: str = "silent_lipsync",
+    ) -> dict[str, Any]:
+        """Publish a silent 50 Hz 5-vowel lip-sync chunk + text bubble over SSE."""
+        safe_text = scrub_sensitive_text(str(text or "").strip())[:500]
+        audio_meta = synthesize_text_lipsync_50hz(safe_text)
+        with self._lock:
+            self._demo_counter += 1
+            seq = self._demo_counter
+        utt_id = str(utterance_id or f"reply-{seq}")[:64]
+        payload: dict[str, Any] = {
+            "event_type": "tts_speech_chunk",
+            "utterance_id": utt_id,
+            "chunk_index": 0,
+            "is_final_chunk": True,
+            "is_final": True,
+            "committed_text": safe_text,
+            "speech_text": safe_text,
+            "tts_commit_delta": safe_text,
+            "audio_meta": audio_meta,
+            "emotion_hint": str(emotion or "gentle").strip().lower() or "gentle",
+            "play_audio": False,
+            "synthetic_lipsync": True,
+            "reason": reason,
+        }
+        self.event_bus.publish("tts_speech_chunk", payload)
+        return payload
+
+    def _dispatch_partner_reply_speech(
+        self,
+        reply: str,
+        *,
+        emotion: str = "gentle",
+        focus_state: str = MICRO_PAUSE,
+        explicit_play_audio: bool | None = None,
+        already_spoken_stream: bool = False,
+        extra_partner_payload: dict[str, Any] | None = None,
+        engram_online_hint: bool | None = None,
+    ) -> dict[str, Any]:
+        """Publish `partner_reply` and drive :18080 TTS audio or silent 50 Hz lip-sync fallback."""
+        safe_reply = scrub_sensitive_text(str(reply or "").strip())
+        partner_payload: dict[str, Any] = {
+            "speech_text": safe_reply,
+            "emotion": emotion,
+            "focus_state": focus_state,
+            "active_project": self.active_project,
+        }
+        if isinstance(extra_partner_payload, dict):
+            partner_payload.update(extra_partner_payload)
+        self.event_bus.publish("partner_reply", partner_payload)
+
+        if not safe_reply:
+            return {"tts_spoken": False, "play_audio": False, "mode": "empty", "reason": "empty_reply"}
+        if already_spoken_stream:
+            return {"tts_spoken": True, "play_audio": bool(explicit_play_audio), "mode": "stream_tts", "reason": "stream_tts"}
+
+        want_tts, eff_play_audio, reason = self._resolve_tts_policy(
+            explicit_play_audio=explicit_play_audio,
+            focus_state=focus_state,
+            proactive=False,
+        )
+        can_try_engram = want_tts and (engram_online_hint is not False) and (not self.engram.is_circuit_open)
+        if can_try_engram:
+            tts_res = self.voice_relay.speak(
+                text=safe_reply[:500],
+                lang="auto",
+                play_audio=eff_play_audio,
+                emit_hud=True,
+                emotion_hint=emotion,
+                focus_state=focus_state,
+                proactive=False,
+            )
+            tts_failed = (
+                bool(tts_res.get("offline_degraded"))
+                or str(tts_res.get("status", "")).lower() in ("offline_degraded", "error", "suppressed")
+            )
+            if not tts_failed:
+                return {
+                    "tts_spoken": True,
+                    "play_audio": eff_play_audio,
+                    "mode": "engram_tts",
+                    "reason": reason,
+                    "tts_result": tts_res,
+                }
+            reason = "engram_offline_fallback"
+
+        chunk = self._emit_silent_lipsync_chunk(safe_reply, emotion=emotion, reason=reason)
+        return {
+            "tts_spoken": False,
+            "play_audio": False,
+            "mode": "silent_lipsync",
+            "reason": reason,
+            "audio_meta": chunk["audio_meta"],
+        }
+
+    def stop_voice_speech(
+        self,
+        *,
+        muted: bool | None = None,
+        app_exe: str | None = None,
+        focus_state: str | None = None,
+        record_barge_in: bool = True,
+        reason: str = "user_stop",
+    ) -> dict[str, Any]:
+        """Stop upstream :18080 TTS, clear speaking state, and broadcast `tts_stop` over SSE."""
+        snap = self.probe.get_cached_window_snapshot()
+        if app_exe:
+            barge_app = str(app_exe)
+            allow_record = bool(record_barge_in)
+        else:
+            shielded = self.privacy.check_probe(self.probe).blocked
+            barge_app = "" if shielded else (snap.foreground_exe or "")
+            allow_record = bool(record_barge_in) and not shielded
+        res = self.voice_relay.stop_tts(
+            muted=muted,
+            app_exe=barge_app,
+            focus_state=str(focus_state or self.fsm.current_state),
+            record_barge_in=allow_record,
+            emit_stop_event=True,
+            reason=reason,
+        )
+        return res
+
+    def _handle_self_study_chat_intent(
+        self,
+        intent: dict[str, Any],
+        focus_state: str,
+        *,
+        explicit_play_audio: bool | None = None,
+    ) -> dict[str, Any]:
+        """Execute user-instructed read-only self-study configuration or scan directly from chat."""
+        action = str(intent.get("action") or "")
+        emotion = "proud"
+        result_payload: dict[str, Any] = {"action": action}
+        try:
+            if action == "add_local_root":
+                raw_path = str(intent.get("path") or "").strip()
+                updated = self.self_study_config.update({"add_root": raw_path, "enabled": True}, persist=True)
+                self._sync_telemetry_from_self_study()
+                tele = self.telemetry.sample().to_dict()
+                self.event_bus.publish("self_study_updated", {"action": "config", "config": updated, "telemetry": tele})
+                slugs = updated.get("root_slugs") or {}
+                matched_slug = ""
+                for k, v in slugs.items():
+                    if k.rstrip("\\/").lower() == raw_path.rstrip("\\/").lower():
+                        matched_slug = str(v)
+                        break
+                slug_note = f"（スラッグ: {matched_slug}）" if matched_slug else ""
+                reply = (
+                    f"読み取り専用の学習フォルダを追加して、自動ROM学習もオンにしておいたよ{slug_note}。"
+                    "元のファイルは1バイトも変更しないから安心してね。"
+                )
+                result_payload["config"] = updated
+
+            elif action == "add_ssh_root":
+                entry = dict(intent.get("entry") or {})
+                updated = self.self_study_config.update({"add_ssh_root": entry, "enabled": True}, persist=True)
+                self._sync_telemetry_from_self_study()
+                tele = self.telemetry.sample().to_dict()
+                probe = self.ssh_learner.test_connection(
+                    ssh_target=str(entry.get("ssh_target") or ""),
+                    remote_path=str(entry.get("remote_path") or ""),
+                    port=int(entry.get("port", 22)),
+                    remote_os=str(entry.get("remote_os") or "auto"),
+                    alias=str(entry.get("alias") or "ssh_probe"),
+                    timeout_sec=3.5,
+                )
+                self.event_bus.publish("self_study_updated", {"action": "config", "config": updated, "telemetry": tele})
+                al = entry.get("alias", "remote")
+                node = entry.get("linked_mesh_node") or "-"
+                result_payload["config"] = updated
+                result_payload["ssh_test"] = probe
+                if probe.get("status") == "ok":
+                    cnt = int(probe.get("top_entries_count") or 0)
+                    reply = (
+                        f"SSHリモート学習先（alias: {al}, 連携ノード: {node}）を登録して、"
+                        f"読み取り専用の接続テストも通ったよ！（直下 {cnt} 件を確認・自動ROM学習オン）"
+                    )
+                else:
+                    emotion = "gentle"
+                    p_st = probe.get("status", "unreachable")
+                    p_msg = str(probe.get("message") or "")[:120]
+                    reply = (
+                        f"SSHリモート学習先（alias: {al}, 連携ノード: {node}）を設定に登録して自動ROM学習もオンにしたよ。"
+                        f"ただ今の接続テストは [{p_st}]（{p_msg}）だったから、"
+                        "相手PCがスリープ中か、SSH公開鍵認証（パスワードなしログイン）の設定を確認してみてね。"
+                    )
+
+            elif action in ("enable_study", "disable_study"):
+                en = action == "enable_study"
+                updated = self.self_study_config.update({"enabled": en}, persist=True)
+                self._sync_telemetry_from_self_study()
+                tele = self.telemetry.sample().to_dict()
+                self.event_bus.publish("self_study_updated", {"action": "config", "config": updated, "telemetry": tele})
+                result_payload["config"] = updated
+                reply = (
+                    "自動ROM学習をオンにしたよ！アイドル時に読み取り専用で少しずつ学んでいくね。"
+                    if en
+                    else "自動ROM学習をオフにして停止したよ。再開したくなったらまた声をかけてね。"
+                )
+
+            elif action == "scan_now":
+                has_local = bool(self.self_study_config.study_roots)
+                has_ssh = bool(self.self_study_config.remote_ssh_roots)
+                local_res = self.rom_learner.scan_once() if (has_local or not has_ssh) else None
+                ssh_res = self.ssh_learner.scan_once() if has_ssh else None
+                prof_res = self.preference_profiler.refresh_profile(crystallize_mod=False)
+                self._emit_study_murmurs(local_res, ssh_res)
+                tele = self.telemetry.sample().to_dict()
+                self.event_bus.publish(
+                    "self_study_updated",
+                    {"action": "scan_once", "scan": local_res, "ssh_scan": ssh_res, "profile": prof_res, "telemetry": tele},
+                )
+                l_cnt = int((local_res or {}).get("processed_files") or 0)
+                s_cnt = int((ssh_res or {}).get("processed_files") or 0)
+                result_payload["scan"] = local_res
+                result_payload["ssh_scan"] = ssh_res
+                reply = f"今すぐ差分学習を1回実行したよ！（新規索引: ローカル {l_cnt} 件 / SSH {s_cnt} 件）"
+            else:
+                raise SelfStudyConfigError(f"Unsupported self-study action: {action}")
+
+        except SelfStudyConfigError as exc:
+            emotion = "gentle"
+            safe_err = scrub_text_and_home(str(exc))
+            result_payload["error"] = safe_err
+            reply = f"そのパスは読み取り専用ガードの安全制限に引っかかったため追加できなかったよ（{safe_err}）。"
+
+        tts_meta = self._dispatch_partner_reply_speech(
+            reply,
+            emotion=emotion,
+            focus_state=focus_state,
+            explicit_play_audio=explicit_play_audio,
+        )
+        return {
+            "status": "ok" if "error" not in result_payload else "rejected",
+            "route": "self_study_manage",
+            "reply": reply,
+            "emotion": emotion,
+            "tts": tts_meta,
+            "self_study_result": result_payload,
+        }
+
+    @staticmethod
+    def _parse_avatar_overlay_chat_intent(text: str) -> dict[str, Any] | None:
+        """Detect natural JA/EN avatar render mode & Win32 desktop overlay commands."""
+        low = text.strip().lower()
+        if not low:
+            return None
+
+        # Overlay unlock (check BEFORE lock so 'ロック解除' doesn't match 'ロック')
+        has_overlay_noun = any(
+            k in low
+            for k in (
+                "オーバーレイ",
+                "マスコット",
+                "マウス貫通",
+                "貫通",
+                "overlay",
+                "mascot",
+                "click-through",
+                "click through",
+            )
+        )
+        if has_overlay_noun:
+            if any(
+                k in low
+                for k in (
+                    "ロックを解除",
+                    "ロック解除",
+                    "ロックを外",
+                    "貫通解除",
+                    "貫通を解除",
+                    "アンロック",
+                    "unlock",
+                    "disable click-through",
+                    "disable click through",
+                )
+            ):
+                return {"kind": "overlay_action", "action": "unlock"}
+            if any(
+                k in low
+                for k in (
+                    "ロックして",
+                    "ロックに",
+                    "貫通して",
+                    "貫通にして",
+                    "貫通ロック",
+                    "マウス貫通",
+                    "lock overlay",
+                    "lock mascot",
+                    "click-through",
+                    "click through",
+                )
+            ):
+                return {"kind": "overlay_action", "action": "lock"}
+            if any(
+                k in low
+                for k in (
+                    "隠して",
+                    "閉じて",
+                    "消して",
+                    "非表示",
+                    "hide overlay",
+                    "close overlay",
+                    "hide mascot",
+                    "close mascot",
+                )
+            ):
+                return {"kind": "overlay_action", "action": "close"}
+            if any(
+                k in low
+                for k in (
+                    "表示して",
+                    "出して",
+                    "開いて",
+                    "見せて",
+                    "show overlay",
+                    "open overlay",
+                    "show mascot",
+                    "open mascot",
+                )
+            ):
+                return {"kind": "overlay_action", "action": "open"}
+
+        # Render mode switches
+        has_switch_verb = any(
+            k in low
+            for k in (
+                "切り替え",
+                "切替",
+                "にして",
+                "に戻して",
+                "変更",
+                "モード",
+                "switch to",
+                "use ",
+                "mode",
+            )
+        )
+        if has_switch_verb:
+            if any(k in low for k in ("3d vrm", "vrm_3d", "vrmモード", "vrmに", "3dモード", "3dに")):
+                return {"kind": "avatar_mode", "render_mode": "vrm_3d"}
+            if any(k in low for k in ("2.5d", "layered_25d", "live2d")):
+                return {"kind": "avatar_mode", "render_mode": "layered_25d"}
+            if any(k in low for k in ("2dモード", "2dに", "procedural_2d", "プロシージャル", "2d procedural")):
+                return {"kind": "avatar_mode", "render_mode": "procedural_2d"}
+            if any(k in low for k in ("アバター", "モデル", "avatar", "描画")) and any(
+                k in low for k in ("自動", "オート", "auto")
+            ):
+                return {"kind": "avatar_mode", "render_mode": "auto"}
+        return None
+
+    def _handle_avatar_overlay_chat_intent(
+        self,
+        intent: dict[str, Any],
+        *,
+        focus_state: str,
+        spawn_overlay: bool = True,
+        explicit_play_audio: bool | None = None,
+    ) -> dict[str, Any]:
+        kind = str(intent.get("kind") or "")
+        if kind == "overlay_action":
+            act = str(intent.get("action") or "toggle")
+            ov = self.handle_overlay_action(act, spawn_process=spawn_overlay)
+            reply_map = {
+                "open": "了解、透過デスクトップマスコットを表示するね。",
+                "close": "了解、透過デスクトップマスコットを閉じたよ。",
+                "lock": "了解、透過マスコットをマウス貫通ロック（Alt+Shift+L で解除可能）にしたよ。",
+                "unlock": "了解、透過マスコットのロックを解除したよ。ドラッグで移動できるよ。",
+            }
+            reply = reply_map.get(act, f"了解、オーバーレイ操作（{act}）を反映したよ。")
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="cheerful",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
+            )
+            return {
+                "status": "ok",
+                "route": "avatar_overlay_manage",
+                "reply": reply,
+                "emotion": "cheerful",
+                "tts": tts_meta,
+                "overlay_status": ov,
+            }
+
+        rm = str(intent.get("render_mode") or "auto")
+        res = self.avatar.select_avatar(
+            {"render_mode": rm},
+            persist=True,
+            focus_state=focus_state,
+            engram_status=self._last_engram_status,
+        )
+        state = self.get_avatar_state()
+        catalog = res.get("catalog") or self.get_avatar_catalog()
+        self._broadcast_avatar_updated(state, catalog)
+        eff = str(state.get("mode") or rm)
+        reply = f"了解、アバター描画モードを {rm}（実効: {eff}）に切り替えたよ。"
+        tts_meta = self._dispatch_partner_reply_speech(
+            reply,
+            emotion="cheerful",
+            focus_state=focus_state,
+            explicit_play_audio=explicit_play_audio,
+        )
+        return {
+            "status": "ok",
+            "route": "avatar_overlay_manage",
+            "reply": reply,
+            "emotion": "cheerful",
+            "tts": tts_meta,
+            "avatar_state": state,
+            "avatar_catalog": catalog,
+        }
+
     def handle_chat(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Smart chat dispatcher: verbal unlock -> glossary -> screen query -> partner chat."""
+        """Smart chat dispatcher: verbal unlock -> glossary -> self-study -> screen query -> partner chat."""
         text = str(body.get("text") or body.get("message") or "").strip()
         if not text:
             raise ValueError("Missing required field 'text'.")
 
-        play_audio = bool(body.get("play_audio", False))
+        explicit_play_audio: bool | None = (
+            bool(body["play_audio"]) if ("play_audio" in body and body.get("play_audio") is not None) else None
+        )
+        play_audio = bool(explicit_play_audio) if explicit_play_audio is not None else False
         snap = self.probe.get_cached_window_snapshot()
         app_exe = snap.foreground_exe or "chat"
         focus_state = self.fsm.current_state
@@ -974,20 +1975,18 @@ class ReverieDaemon:
                     "active_unlocks": self.privacy.active_unlocks(),
                 },
             )
-            self.event_bus.publish(
-                "partner_reply",
-                {
-                    "speech_text": reply,
-                    "emotion": "gentle",
-                    "focus_state": focus_state,
-                    "active_project": self.active_project,
-                },
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="gentle",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
             )
             return {
                 "status": "ok",
                 "route": "privacy_unlock",
                 "reply": reply,
                 "emotion": "gentle",
+                "tts": tts_meta,
                 "unlock_result": res,
                 "active_unlocks": self.privacy.active_unlocks(),
             }
@@ -1013,22 +2012,76 @@ class ReverieDaemon:
                     f"覚えたよ！『{glossary_intent['source_term']}』は"
                     f"『{glossary_intent['target_term']}』（scope: {scope}）として訳すね。"
                 )
-            self.event_bus.publish(
-                "partner_reply",
-                {
-                    "speech_text": reply,
-                    "emotion": "proud",
-                    "focus_state": focus_state,
-                    "active_project": self.active_project,
-                },
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="proud",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
             )
             return {
                 "status": "ok",
                 "route": "glossary_upsert",
                 "reply": reply,
                 "emotion": "proud",
+                "tts": tts_meta,
                 "glossary_result": res,
             }
+
+        # 2.5. Conversational self-study management (local folders / SSH roots / enable / scan)
+        study_intent = parse_self_study_instruction(text)
+        if study_intent is not None:
+            return self._handle_self_study_chat_intent(
+                study_intent,
+                focus_state,
+                explicit_play_audio=explicit_play_audio,
+            )
+
+        # 2.6. Conversational confirmation / correction feedback for activity observation murmurs
+        fb_intent = parse_murmur_feedback_instruction(
+            text,
+            has_recent_observation=self.murmur_engine.has_recent_observation(within_sec=600.0),
+        )
+        if fb_intent is not None:
+            fb_res = self.murmur_engine.record_feedback(
+                verdict=str(fb_intent.get("verdict") or "confirm"),
+                corrected_activity=str(fb_intent.get("corrected_activity") or ""),
+                corrected_genre=str(fb_intent.get("corrected_genre") or ""),
+            )
+            verdict = str(fb_intent.get("verdict") or "confirm")
+            if verdict == "confirm":
+                reply = "よかった、合ってたんだね！この作業パターンも覚えておくよ。"
+            elif verdict == "correct":
+                learned_act = str(fb_res.get("learned_activity") or fb_intent.get("corrected_activity") or "")
+                reply = (
+                    f"教えてくれてありがとう！今は『{learned_act}』なんだね。"
+                    "しっかり覚えて次からの観察に活かすよ。"
+                )
+            else:
+                reply = "わかったよ、今は静かに見守ってるね。"
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="warm",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
+            )
+            return {
+                "status": str(fb_res.get("status") or "ok"),
+                "route": "murmur_feedback",
+                "reply": reply,
+                "emotion": "warm",
+                "tts": tts_meta,
+                "feedback_result": fb_res,
+            }
+
+        # 2.6 Conversational avatar render mode & Win32 overlay commands
+        ao_intent = self._parse_avatar_overlay_chat_intent(text)
+        if ao_intent is not None:
+            return self._handle_avatar_overlay_chat_intent(
+                ao_intent,
+                focus_state=focus_state,
+                spawn_overlay=bool(body.get("spawn_overlay", True)),
+                explicit_play_audio=explicit_play_audio,
+            )
 
         # 3. Spatial screen query intent
         screen_intent = parse_screen_query_intent(text)
@@ -1093,13 +2146,40 @@ class ReverieDaemon:
             )
 
         emotion = "warm" if focus_state == IMMERSIVE_LOCK else "gentle"
+        ui_lang = str(load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
         job_snippet = self.dual_brain.build_context_snippet()
         status_query = is_job_status_query(text)
+        text_low = text.lower()
+        mesh_query = any(k in text_low for k in _MESH_STATUS_KEYWORDS)
+        mesh_line = self.multi_pc_mesh.mesh_summary()
+        recall_res = self.corpus_recall.recall(
+            text,
+            active_project=self.active_project,
+            limit=4,
+            lang=ui_lang,
+        )
+        recalled_hits = [
+            h for h in (recall_res.get("hits") or []) if float(h.get("score", 0.0)) >= 0.35
+        ]
+        recalled_shards: list[str] = []
+        for h in recalled_hits:
+            mid = str(h.get("mod_id") or "")
+            if mid and mid not in recalled_shards:
+                recalled_shards.append(mid)
+        recall_snippet = (
+            self.corpus_recall.format_recall_context(recalled_hits, max_chars=1200)
+            if recalled_hits
+            else ""
+        )
         context_line = f"Active project: {self.active_project or 'none'}, focus_state: {focus_state}, presence_mode: {self.policy.presence_mode}."
         system_content = (
             "あなたはユーザーの傍らに常駐する温かく簡潔な相棒パートナー AI（Reverie）です。"
             "日本語で自然に返答してください。" + context_line
         )
+        if mesh_line:
+            system_content += f"\n自宅 LAN マルチ PC 稼働状況: {mesh_line}"
+        if recall_snippet:
+            system_content += f"\n[想起されたローカル/SSH学習知識]\n{recall_snippet}"
         if job_snippet:
             system_content += f"\n現在の裏ジョブ状況:\n{job_snippet}"
         messages = [
@@ -1112,11 +2192,16 @@ class ReverieDaemon:
         first_audio_ready_ms: Any = None
         reply = ""
         if stream_tts:
+            _want_stream_tts, stream_play_audio, _stream_reason = self._resolve_tts_policy(
+                explicit_play_audio=explicit_play_audio,
+                focus_state=focus_state,
+                proactive=False,
+            )
             raw_speak = self.voice_relay.speak_stream(
                 messages=messages,
                 priority="p0",
                 max_new_tokens=int(body.get("max_new_tokens", 160)),
-                play_audio=play_audio,
+                play_audio=stream_play_audio,
                 emit_hud=True,
                 persona_id=str(body.get("persona") or ""),
                 emotion_hint=emotion,
@@ -1161,7 +2246,16 @@ class ReverieDaemon:
                     reply = str(msg.get("content") or "").strip()
 
         if not reply:
-            if status_query and not engram_online and job_snippet:
+            if recalled_hits:
+                reply = self.corpus_recall.synthesize_offline_answer(
+                    text,
+                    recalled_hits,
+                    mesh_summary=mesh_line if mesh_query else "",
+                    lang=ui_lang,
+                )
+            elif mesh_query and mesh_line:
+                reply = f"現在の自宅 LAN マルチ PC メッシュ状況だよ: {mesh_line}"
+            elif status_query and not engram_online and job_snippet:
                 reply = (
                     "今は :18080 エンジンがオフライン縮退モードだけど、"
                     f"手元のジョブ台帳だとこういう状況だよ。\n{job_snippet}"
@@ -1173,6 +2267,9 @@ class ReverieDaemon:
                 reply = f"受け取ったよ{proj_part}。今は :18080 エンジンがオフライン縮退モードだから、接続できたらすぐ本調子で答えるね。"
 
         recalled_mods = list((engram_resp.get("ek_meta") or {}).get("auto_recalled_mods") or [])
+        for sh_id in recalled_shards:
+            if sh_id not in recalled_mods:
+                recalled_mods.append(sh_id)
 
         if not decision.blocked:
             self.db.record_chat_turn(
@@ -1189,26 +2286,29 @@ class ReverieDaemon:
                 referenced_mods=recalled_mods,
             )
 
-        self.event_bus.publish(
-            "partner_reply",
-            {
-                "speech_text": reply,
-                "emotion": emotion,
-                "focus_state": focus_state,
-                "active_project": self.active_project,
+        tts_meta = self._dispatch_partner_reply_speech(
+            reply,
+            emotion=emotion,
+            focus_state=focus_state,
+            explicit_play_audio=explicit_play_audio,
+            already_spoken_stream=bool(stream_tts and engram_online),
+            extra_partner_payload={
                 "mounted_mods": recalled_mods,
+                "recalled_shards": recalled_shards,
             },
+            engram_online_hint=engram_online,
         )
-        if bool(body.get("demo_lip_sync", False)) and not engram_online:
-            self.emit_demo_utterance(text=reply, emotion=emotion, play_audio=False)
         result: dict[str, Any] = {
             "status": "ok",
             "route": "chat",
             "reply": reply,
             "emotion": emotion,
+            "tts": tts_meta,
             "active_project": self.active_project,
             "focus_state": focus_state,
             "engram_online": engram_online,
+            "recalled_shards": recalled_shards,
+            "recalled_hits": recalled_hits,
             "ek_meta": engram_resp.get("ek_meta") if isinstance(engram_resp, dict) else None,
         }
         if stream_tts:
@@ -1311,7 +2411,12 @@ class ReverieDaemon:
                         return
                     raise
 
-            def _read_json_body(self) -> dict[str, Any] | None:
+            def _read_json_body(
+                self,
+                *,
+                max_bytes: int = _MAX_REQUEST_BODY_BYTES,
+                require_json_content_type: bool = False,
+            ) -> dict[str, Any] | None:
                 cl_hdr = self.headers.get("Content-Length")
                 if not cl_hdr:
                     return {}
@@ -1331,17 +2436,20 @@ class ReverieDaemon:
                         {"error": "bad_request", "message": "Negative Content-Length."},
                     )
                     return None
-                if length > _MAX_REQUEST_BODY_BYTES:
+                if length > max_bytes:
                     self._prepare_early_reject()
                     self._send_json(
                         HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                        {"error": "payload_too_large", "message": "Request body exceeds 8 MiB limit."},
+                        {
+                            "error": "payload_too_large",
+                            "message": f"Request body exceeds {max_bytes} byte limit.",
+                        },
                     )
                     return None
-                if length == 0:
-                    return {}
                 ct_hdr = (self.headers.get("Content-Type") or "").strip().lower()
-                if ct_hdr and "application/json" not in ct_hdr:
+                if (require_json_content_type and "application/json" not in ct_hdr) or (
+                    ct_hdr and "application/json" not in ct_hdr
+                ):
                     self._prepare_early_reject()
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
@@ -1351,6 +2459,8 @@ class ReverieDaemon:
                         },
                     )
                     return None
+                if length == 0:
+                    return {}
                 raw = self.rfile.read(length)
                 try:
                     obj = json.loads(raw.decode("utf-8"))
@@ -1400,6 +2510,57 @@ class ReverieDaemon:
                         self._send_json(HTTPStatus.OK, daemon.get_avatar_state())
                         return
 
+                    if path == "/v1/avatar/catalog":
+                        self._send_json(HTTPStatus.OK, daemon.get_avatar_catalog())
+                        return
+
+                    if path == "/v1/avatar/vrm_meta":
+                        self._send_json(HTTPStatus.OK, daemon.avatar.get_vrm_meta())
+                        return
+
+                    if path == "/v1/avatar/vrm_model":
+                        with daemon._asset_semaphore:
+                            data, content_type = daemon.avatar.resolve_active_vrm_bytes()
+                        self._send_binary(HTTPStatus.OK, data, content_type)
+                        return
+
+                    if path == "/v1/avatar/vrm_runtime.js":
+                        if not _VRM_RUNTIME_JS_PATH.is_file():
+                            self._send_json(
+                                HTTPStatus.NOT_FOUND,
+                                {"error": "vrm_runtime_missing", "message": "vrm_webgl_lite.js not found."},
+                            )
+                            return
+                        self._send_binary(
+                            HTTPStatus.OK,
+                            _VRM_RUNTIME_JS_PATH.read_bytes(),
+                            "application/javascript; charset=utf-8",
+                        )
+                        return
+
+                    if path == "/v1/overlay/status":
+                        self._send_json(HTTPStatus.OK, daemon.get_overlay_status())
+                        return
+
+                    if path == "/v1/mesh/status":
+                        raw_ref = str((query.get("refresh") or ["1"])[0]).strip().lower()
+                        do_refresh = raw_ref not in ("0", "false", "no")
+                        self._send_json(
+                            HTTPStatus.OK,
+                            daemon.multi_pc_mesh.get_status(refresh=do_refresh),
+                        )
+                        return
+
+                    if path == "/v1/mesh/config":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "config": daemon.multi_pc_mesh_config.snapshot(include_secret=False),
+                            },
+                        )
+                        return
+
                     if path.startswith("/v1/avatar/assets/"):
                         raw_segment = path[len("/v1/avatar/assets/") :]
                         if ".." in raw_segment or "%2e%2e" in raw_segment.lower():
@@ -1430,10 +2591,83 @@ class ReverieDaemon:
                         self._send_json(HTTPStatus.OK, {"status": "ok", **prefs})
                         return
 
-                    if path == "/v1/ui/prefs":
-                        saved = save_ui_prefs(daemon.config.runtime_dir, body)
-                        daemon.event_bus.publish("ui_prefs_updated", {"lang": saved["lang"]})
-                        self._send_json(HTTPStatus.OK, {"status": "ok", **saved})
+                    if path == "/v1/self_study/status":
+                        self._send_json(HTTPStatus.OK, daemon.get_self_study_status())
+                        return
+
+                    if path == "/v1/self_study/config":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "config": daemon.self_study_config.snapshot(),
+                                "telemetry": daemon.telemetry.sample().to_dict(),
+                            },
+                        )
+                        return
+
+                    if path == "/v1/memory/preferences":
+                        raw_cat = (query.get("category") or [None])[0]
+                        cat = (
+                            raw_cat.strip()
+                            if isinstance(raw_cat, str) and raw_cat.strip()
+                            else None
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "preferences": daemon.db.list_preferences(category=cat),
+                            },
+                        )
+                        return
+
+                    if path == "/v1/memory/taxonomy":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "taxonomy": daemon.db.get_corpus_taxonomy_summary(),
+                            },
+                        )
+                        return
+
+                    if path == "/v1/memory/recall":
+                        q_text = str((query.get("q") or query.get("query") or [""])[0])
+                        genre_f = (query.get("genre") or [None])[0]
+                        root_f = (query.get("root_slug") or [None])[0]
+                        try:
+                            lim = int((query.get("limit") or ["4"])[0])
+                        except ValueError:
+                            lim = 4
+                        ui_lang = str(load_ui_prefs(daemon.config.runtime_dir).get("lang") or "ja")
+                        res = daemon.corpus_recall.recall(
+                            q_text,
+                            active_project=daemon.active_project,
+                            genre=genre_f,
+                            root_slug=root_f,
+                            limit=lim,
+                            lang=ui_lang,
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/murmurs/recent":
+                        try:
+                            lim = int((query.get("limit") or ["20"])[0])
+                        except ValueError:
+                            lim = 20
+                        kind_f = (query.get("kind") or [None])[0]
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "murmurs": daemon.murmur_engine.recent_murmurs(
+                                    limit=lim,
+                                    kind=kind_f if isinstance(kind_f, str) and kind_f.strip() else None,
+                                ),
+                            },
+                        )
                         return
 
                     if path == "/v1/policy":
@@ -1521,19 +2755,19 @@ class ReverieDaemon:
                 except AvatarAssetSecurityError as exc:
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
-                        {"error": "avatar_asset_security_violation", "message": str(exc)},
+                        {"error": "avatar_asset_security_violation", "message": scrub_text_and_home(str(exc))},
                     )
                 except FileNotFoundError as exc:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
-                        {"error": "not_found", "message": str(exc)},
+                        {"error": "not_found", "message": scrub_text_and_home(str(exc))},
                     )
                 except Exception as exc:
                     self._send_json(
                         HTTPStatus.INTERNAL_SERVER_ERROR,
                         {
                             "error": "internal_server_error",
-                            "message": scrub_sensitive_text(f"{type(exc).__name__}: {exc}"),
+                            "message": scrub_text_and_home(f"{type(exc).__name__}: {exc}"),
                         },
                     )
 
@@ -1581,8 +2815,12 @@ class ReverieDaemon:
                         if evt is None:
                             break
 
-                        evt_id = str(evt.get("event_id") or "")
-                        evt_name = str(evt.get("event_type") or evt.get("type") or "message")
+                        evt_id = str(evt.get("event_id") or "").replace("\r", "").replace("\n", "")
+                        evt_name = (
+                            str(evt.get("event_type") or evt.get("type") or "message")
+                            .replace("\r", "")
+                            .replace("\n", "")
+                        )
                         payload_json = json.dumps(evt, ensure_ascii=False)
                         frame = f"id: {evt_id}\nevent: {evt_name}\ndata: {payload_json}\n\n"
                         self.wfile.write(frame.encode("utf-8"))
@@ -1597,11 +2835,63 @@ class ReverieDaemon:
                     daemon.event_bus.unsubscribe(sub_q)
                     self.close_connection = True
 
-            def do_POST(self) -> None:  # noqa: N802
-                if not self._enforce_loopback():
+            def _handle_satellite_heartbeat(self) -> None:
+                """Strict Bearer-authenticated LAN/Loopback-only satellite heartbeat handler."""
+                client_ip = self.client_address[0] if self.client_address else ""
+                if not is_allowed_satellite_peer(client_ip, self.headers):
+                    self._prepare_early_reject()
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "forbidden_satellite_auth", "message": "Forbidden."},
+                    )
                     return
+                allow_sat, expected = daemon.multi_pc_mesh_config.get_satellite_auth_state()
+                auth_hdr = (self.headers.get("Authorization") or "").strip()
+                provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+                # Compare fixed-length SHA-256 digests in constant time to prevent token length oracle
+                tok_ok = (
+                    allow_sat
+                    and len(expected) >= _MIN_SATELLITE_TOKEN_LEN
+                    and bool(provided)
+                    and hmac.compare_digest(
+                        hashlib.sha256(provided.encode("utf-8")).digest(),
+                        hashlib.sha256(expected.encode("utf-8")).digest(),
+                    )
+                )
+                if not tok_ok:
+                    self._prepare_early_reject()
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "forbidden_satellite_auth", "message": "Forbidden."},
+                    )
+                    return
+                body = self._read_json_body(
+                    max_bytes=_MAX_SATELLITE_BODY_BYTES,
+                    require_json_content_type=True,
+                )
+                if body is None:
+                    return
+                try:
+                    res = daemon.multi_pc_mesh.ingest_satellite_heartbeat(body)
+                    daemon.event_bus.publish(
+                        "mesh_updated",
+                        {"source": "satellite", "node_id": res.get("node_id")},
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "bad_request", "message": scrub_text_and_home(str(exc))},
+                    )
+
+            def do_POST(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
+                if path == "/v1/mesh/satellite_heartbeat":
+                    self._handle_satellite_heartbeat()
+                    return
+                if not self._enforce_loopback():
+                    return
                 body = self._read_json_body()
                 if body is None:
                     return
@@ -1609,7 +2899,7 @@ class ReverieDaemon:
                 try:
                     if path == "/v1/ui/prefs":
                         saved = save_ui_prefs(daemon.config.runtime_dir, body)
-                        daemon.event_bus.publish("ui_prefs_updated", {"lang": saved["lang"]})
+                        daemon.event_bus.publish("ui_prefs_updated", dict(saved))
                         self._send_json(HTTPStatus.OK, {"status": "ok", **saved})
                         return
 
@@ -1777,21 +3067,13 @@ class ReverieDaemon:
                         self._send_json(HTTPStatus.OK, res)
                         return
 
-                    if path == "/v1/sensory/stop_tts":
-                        snap = daemon.probe.get_cached_window_snapshot()
-                        explicit_app = body.get("app_exe")
-                        if explicit_app:
-                            barge_app = str(explicit_app)
-                            allow_record = bool(body.get("record_barge_in", True))
-                        else:
-                            shielded = daemon.privacy.check_probe(daemon.probe).blocked
-                            barge_app = "" if shielded else (snap.foreground_exe or "")
-                            allow_record = bool(body.get("record_barge_in", True)) and not shielded
-                        res = daemon.voice_relay.stop_tts(
+                    if path in ("/v1/sensory/stop_tts", "/v1/voice/stop"):
+                        res = daemon.stop_voice_speech(
                             muted=body.get("muted"),
-                            app_exe=barge_app,
-                            focus_state=str(body.get("focus_state") or daemon.fsm.current_state),
-                            record_barge_in=allow_record,
+                            app_exe=body.get("app_exe"),
+                            focus_state=body.get("focus_state"),
+                            record_barge_in=bool(body.get("record_barge_in", True)),
+                            reason=str(body.get("reason") or "user_stop"),
                         )
                         self._send_json(HTTPStatus.OK, res)
                         return
@@ -1829,6 +3111,17 @@ class ReverieDaemon:
                         gov_res = daemon.governor.evaluate_storage_and_govern(
                             daemon.telemetry.sample()
                         )
+                        if sleep_res.get("status") == "frozen_disk_floor":
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "status": "frozen_disk_floor",
+                                    "storage_freeze_active": True,
+                                    "sleep": sleep_res,
+                                    "governance": gov_res,
+                                },
+                            )
+                            return
                         daemon.event_bus.publish(
                             "sleep_consolidated",
                             {
@@ -1842,6 +3135,246 @@ class ReverieDaemon:
                             HTTPStatus.OK,
                             {"status": "ok", "sleep": sleep_res, "governance": gov_res},
                         )
+                        return
+
+                    if path == "/v1/self_study/config":
+                        updated = daemon.self_study_config.update(body, persist=True)
+                        daemon._sync_telemetry_from_self_study()
+                        tele = daemon.telemetry.sample().to_dict()
+                        daemon.event_bus.publish(
+                            "self_study_updated",
+                            {"action": "config", "config": updated, "telemetry": tele},
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"status": "ok", "config": updated, "telemetry": tele},
+                        )
+                        return
+
+                    if path == "/v1/mesh/config":
+                        updated = daemon.multi_pc_mesh_config.update(body, persist=True)
+                        daemon.event_bus.publish("mesh_updated", {"action": "config", "config": updated})
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "config": updated})
+                        return
+
+                    if path == "/v1/self_study/ssh_test":
+                        res = daemon.ssh_learner.test_connection(
+                            ssh_target=str(body.get("ssh_target") or ""),
+                            remote_path=str(body.get("remote_path") or ""),
+                            port=body.get("port", 22),
+                            remote_os=str(body.get("remote_os") or "auto"),
+                            alias=str(body.get("alias") or "ssh_probe"),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/self_study/scan_once":
+                        has_local = bool(daemon.self_study_config.study_roots)
+                        has_ssh = bool(daemon.self_study_config.remote_ssh_roots)
+                        scan_res = daemon.rom_learner.scan_once() if (has_local or not has_ssh) else None
+                        if scan_res is not None and scan_res.get("status") == "frozen_disk_floor":
+                            tele = daemon.telemetry.sample().to_dict()
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "status": "frozen_disk_floor",
+                                    "storage_freeze_active": True,
+                                    "scan": scan_res,
+                                    "ssh_scan": None,
+                                    "profile": None,
+                                    "telemetry": tele,
+                                },
+                            )
+                            return
+
+                        ssh_scan_res: dict[str, Any] | None = None
+                        if has_ssh:
+                            if (
+                                daemon.multi_pc_mesh_config.enabled
+                                and daemon.multi_pc_mesh_config.pc_monitor_url
+                                and not daemon.telemetry.sample().storage_freeze_active
+                            ):
+                                daemon.multi_pc_mesh.poll_once(force=True)
+                            ssh_scan_res = daemon.ssh_learner.scan_once(
+                                force=bool(body.get("force", False)),
+                                alias=body.get("alias"),
+                            )
+                            if ssh_scan_res.get("status") == "frozen_disk_floor":
+                                tele = daemon.telemetry.sample().to_dict()
+                                self._send_json(
+                                    HTTPStatus.OK,
+                                    {
+                                        "status": "frozen_disk_floor",
+                                        "storage_freeze_active": True,
+                                        "scan": scan_res or ssh_scan_res,
+                                        "ssh_scan": ssh_scan_res,
+                                        "profile": None,
+                                        "telemetry": tele,
+                                    },
+                                )
+                                return
+
+                        eff_scan = scan_res if scan_res is not None else (ssh_scan_res or {"status": "ok"})
+                        prof_res = daemon.preference_profiler.refresh_profile(
+                            crystallize_mod=bool(body.get("crystallize_preferences", False))
+                        )
+                        study_murmurs = daemon._emit_study_murmurs(
+                            scan_res,
+                            ssh_scan_res,
+                            emit_murmur=bool(body.get("emit_murmur", False)),
+                        )
+                        tele = daemon.telemetry.sample().to_dict()
+                        daemon.event_bus.publish(
+                            "self_study_updated",
+                            {
+                                "action": "scan_once",
+                                "scan": eff_scan,
+                                "ssh_scan": ssh_scan_res,
+                                "profile": prof_res,
+                                "telemetry": tele,
+                            },
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": eff_scan.get("status", "ok"),
+                                "storage_freeze_active": False,
+                                "scan": eff_scan,
+                                "ssh_scan": ssh_scan_res,
+                                "profile": prof_res,
+                                "murmurs": study_murmurs,
+                                "telemetry": tele,
+                            },
+                        )
+                        return
+
+                    if path == "/v1/murmurs/feedback":
+                        verdict = str(body.get("verdict") or "confirm").strip().lower()
+                        res = daemon.murmur_engine.record_feedback(
+                            murmur_id=body.get("murmur_id"),
+                            verdict=verdict,
+                            corrected_activity=str(body.get("corrected_activity") or ""),
+                            corrected_genre=str(body.get("corrected_genre") or ""),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/murmurs/evaluate_once":
+                        if bool(body.get("refresh_mesh", False)) and daemon.multi_pc_mesh_config.enabled:
+                            daemon.multi_pc_mesh.poll_once(force=True)
+                        use_cached = bool(body.get("use_cached", True))
+                        snap = (
+                            daemon.probe.get_cached_window_snapshot()
+                            if use_cached
+                            else daemon.probe.sample(observation_mode=daemon.policy.observation_mode)
+                        )
+                        obs = daemon.murmur_engine.evaluate_activity_transition(
+                            probe_snapshot=snap,
+                            active_project=body.get("active_project", daemon.active_project),
+                            focus_state=str(body.get("focus_state") or daemon.fsm.current_state),
+                            force=bool(body.get("force", True)),
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "emitted": obs is not None,
+                                "murmur": obs,
+                            },
+                        )
+                        return
+
+                    if path == "/v1/self_study/forget_root":
+                        target = str(
+                            body.get("root") or body.get("root_slug") or body.get("path") or ""
+                        ).strip()
+                        if not target:
+                            raise ValueError("Provide 'root', 'root_slug', or 'path'.")
+                        remove_cfg = bool(body.get("remove_config", True))
+                        res = daemon.preference_profiler.forget_study_root(
+                            target,
+                            daemon.self_study_config,
+                            remove_config=remove_cfg,
+                        )
+                        updated_cfg = daemon.self_study_config.snapshot()
+                        daemon.event_bus.publish(
+                            "self_study_updated",
+                            {"action": "forget_root", "result": res, "config": updated_cfg},
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {**res, "config": updated_cfg},
+                        )
+                        return
+
+                    if path == "/v1/memory/preferences/forget":
+                        if body.get("clear_all") is True:
+                            res = daemon.preference_profiler.forget_all_preferences(
+                                keep_pinned=bool(body.get("keep_pinned", False))
+                            )
+                        else:
+                            pref_key = str(body.get("pref_key") or "").strip()
+                            if not pref_key:
+                                raise ValueError(
+                                    "Missing required field 'pref_key' (or set 'clear_all': true)."
+                                )
+                            res = daemon.preference_profiler.forget_preference(pref_key)
+                        daemon.event_bus.publish(
+                            "self_study_updated",
+                            {"action": "forget_preference", "result": res},
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/memory/preferences/upsert":
+                        pref_key = str(body.get("pref_key") or "").strip()
+                        pref_value_raw = body.get("pref_value")
+                        if (
+                            not pref_key
+                            or pref_value_raw is None
+                            or not str(pref_value_raw).strip()
+                        ):
+                            raise ValueError("Both 'pref_key' and 'pref_value' are required.")
+                        if len(pref_key) > 96 or any(
+                            ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+                            for ch in pref_key
+                        ):
+                            raise ValueError(
+                                "Invalid 'pref_key'; expected 1-96 ASCII alphanumeric/._- characters."
+                            )
+                        category = str(body.get("category") or "workflow").strip() or "workflow"
+                        if category not in ("workflow", "schedule", "topic", "interaction"):
+                            raise ValueError(
+                                f"Invalid category {category!r}; expected one of workflow/schedule/topic/interaction."
+                            )
+                        display_label_raw = body.get("display_label")
+                        display_label = (
+                            str(display_label_raw).strip()
+                            if display_label_raw is not None and str(display_label_raw).strip()
+                            else pref_key
+                        )[:128]
+                        pref_value_clean = str(pref_value_raw).strip()[:512]
+                        raw_conf = body.get("confidence", 0.9)
+                        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+                            raise ValueError("'confidence' must be a finite number.")
+                        confidence = float(raw_conf)
+                        if not math.isfinite(confidence):
+                            raise ValueError("'confidence' must be a finite number.")
+                        pinned = bool(body.get("pinned", True))
+                        rec = daemon.db.upsert_preference(
+                            pref_key=pref_key,
+                            category=category,
+                            display_label=scrub_text_and_home(display_label),
+                            pref_value=scrub_text_and_home(pref_value_clean),
+                            confidence=confidence,
+                            pinned=pinned,
+                            force_override_pinned=True,
+                        )
+                        daemon.event_bus.publish(
+                            "self_study_updated",
+                            {"action": "upsert_preference", "preference": rec},
+                        )
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "preference": rec})
                         return
 
                     if path == "/v1/sensory/speak_stream":
@@ -2004,16 +3537,82 @@ class ReverieDaemon:
                     if path == "/v1/avatar/config":
                         daemon.avatar.update_config(body)
                         state = daemon.get_avatar_state()
-                        daemon.event_bus.publish(
-                            "avatar_state_change",
+                        catalog = daemon.get_avatar_catalog()
+                        daemon._broadcast_avatar_updated(state, catalog)
+                        self._send_json(HTTPStatus.OK, state)
+                        return
+
+                    if path == "/v1/avatar/select":
+                        patch = {k: v for k, v in body.items() if k != "persist"}
+                        res = daemon.avatar.select_avatar(
+                            patch,
+                            persist=bool(body.get("persist", True)),
+                            focus_state=daemon.fsm.current_state,
+                            engram_status=daemon._last_engram_status,
+                        )
+                        state = daemon.get_avatar_state()
+                        catalog = res.get("catalog") or daemon.get_avatar_catalog()
+                        daemon._broadcast_avatar_updated(state, catalog)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"status": "ok", "state": state, "catalog": catalog},
+                        )
+                        return
+
+                    if path == "/v1/avatar/register_source":
+                        raw_src = str(body.get("path") or "").strip()
+                        if not raw_src:
+                            raise ValueError("Missing required field 'path'.")
+                        res = daemon.avatar.register_source(
+                            raw_src,
+                            label=str(body.get("label") or ""),
+                            profile_id=str(body.get("profile_id") or ""),
+                            activate=bool(body.get("activate", True)),
+                        )
+                        state = daemon.get_avatar_state()
+                        catalog = res.get("catalog") or daemon.get_avatar_catalog()
+                        daemon._broadcast_avatar_updated(state, catalog)
+                        self._send_json(
+                            HTTPStatus.OK,
                             {
-                                "mode": state.get("mode"),
-                                "config": state.get("config"),
-                                "power_saver_active": state.get("power_saver_active"),
-                                "power_state": state.get("power_state"),
+                                "status": "ok",
+                                "profile": res.get("profile"),
+                                "catalog": catalog,
+                                "state": state,
                             },
                         )
-                        self._send_json(HTTPStatus.OK, state)
+                        return
+
+                    if path == "/v1/avatar/unregister_profile":
+                        pid = str(body.get("profile_id") or "").strip()
+                        if not pid:
+                            raise ValueError("Missing required field 'profile_id'.")
+                        res = daemon.avatar.unregister_profile(pid)
+                        state = daemon.get_avatar_state()
+                        catalog = res.get("catalog") or daemon.get_avatar_catalog()
+                        daemon._broadcast_avatar_updated(state, catalog)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "removed": res.get("removed"),
+                                "catalog": catalog,
+                                "state": state,
+                            },
+                        )
+                        return
+
+                    if path == "/v1/overlay/config":
+                        self._send_json(HTTPStatus.OK, daemon.update_overlay_config(body))
+                        return
+
+                    if path == "/v1/overlay/action":
+                        act = str(body.get("action") or "").strip()
+                        spawn_proc = bool(body.get("spawn_process", True))
+                        self._send_json(
+                            HTTPStatus.OK,
+                            daemon.handle_overlay_action(act, spawn_process=spawn_proc),
+                        )
                         return
 
                     if path == "/v1/avatar/demo_utterance":
@@ -2082,7 +3681,7 @@ class ReverieDaemon:
                 except AvatarAssetSecurityError as exc:
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
-                        {"error": "avatar_asset_security_violation", "message": str(exc)},
+                        {"error": "avatar_asset_security_violation", "message": scrub_text_and_home(str(exc))},
                     )
                 except LogWatcherSecurityError as exc:
                     self._send_json(
@@ -2092,24 +3691,24 @@ class ReverieDaemon:
                 except ModGovernanceViolationError as exc:
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
-                        {"error": "mod_governance_violation", "message": str(exc)},
+                        {"error": "mod_governance_violation", "message": scrub_text_and_home(str(exc))},
                     )
                 except KeyError as exc:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
-                        {"error": "not_found", "message": str(exc)},
+                        {"error": "not_found", "message": scrub_text_and_home(str(exc))},
                     )
-                except (ValueError, FileNotFoundError) as exc:
+                except (SelfStudyConfigError, MultiPcMeshConfigError, ValueError, FileNotFoundError) as exc:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
-                        {"error": "bad_request", "message": str(exc)},
+                        {"error": "bad_request", "message": scrub_text_and_home(str(exc))},
                     )
                 except Exception as exc:
                     self._send_json(
                         HTTPStatus.INTERNAL_SERVER_ERROR,
                         {
                             "error": "internal_server_error",
-                            "message": scrub_sensitive_text(f"{type(exc).__name__}: {exc}"),
+                            "message": scrub_text_and_home(f"{type(exc).__name__}: {exc}"),
                         },
                     )
 

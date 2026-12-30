@@ -232,7 +232,7 @@ def check_1_brain_pairing_states_and_disconnect_log_hygiene() -> None:
         ready_s = time.perf_counter() - t_start
         poll_s = time.perf_counter() - t0
         assert code == 200 and st1["status"] == "ok"
-        assert st1["version"] == reverie.__version__ == "0.3.2"
+        assert st1["version"] == reverie.__version__ == "0.8.0"
         assert st1["brain_link_state"] == "standalone_demo", f"Expected standalone_demo, got {st1}"
         assert st1["brain_link"]["brain_link_state"] == "standalone_demo"
         assert poll_s < 0.25 and ready_s < 0.5, f"Slow readiness: ready={ready_s:.3f}s poll={poll_s:.3f}s"
@@ -316,6 +316,7 @@ def check_2_i18n_prefs_sse_cn_leak_and_bat_crlf() -> None:
     for bat_name in (
         "START-REVERIE-TRAY.bat",
         "OPEN-REVERIE-GUI.bat",
+        "OPEN-REVERIE-OVERLAY.bat",
         "SETUP-REVERIE.bat",
         "PREVIEW-REVERIE-DEMO.bat",
     ):
@@ -341,8 +342,8 @@ def check_2_i18n_prefs_sse_cn_leak_and_bat_crlf() -> None:
         before_av = avatar_local.read_bytes()
 
         saved = save_ui_prefs(rt_dir, {"lang": "en"})
-        assert saved == {"lang": "en"}
-        assert load_ui_prefs(rt_dir) == {"lang": "en"}
+        assert saved == {"lang": "en", "tts_voice_enabled": True, "auto_mute_tts_in_game": True}
+        assert load_ui_prefs(rt_dir) == {"lang": "en", "tts_voice_enabled": True, "auto_mute_tts_in_game": True}
         assert avatar_local.read_bytes() == before_av
 
         cfg = ReverieConfig.from_runtime_dir(rt_dir, port=0, engram_url=f"http://127.0.0.1:{_pick_free_port()}")
@@ -419,7 +420,7 @@ def check_4_bilingual_tray_zero_leaks_and_html_i18n_guards() -> None:
         assert hud_code == 200 and len(hud_bytes) < 62 * 1024, f"ui_hud.html too large: {len(hud_bytes)} B"
         hud_text = hud_bytes.decode("utf-8")
         assert not re.search(r"https?://", hud_text, re.IGNORECASE), "ui_hud.html contains external URL"
-        for tok in ("btnLang", "/v1/ui/prefs", "ui_prefs_updated", "日本語 | EN", "brainBanner", "v0.3.2"):
+        for tok in ("btnLang", "/v1/ui/prefs", "ui_prefs_updated", "日本語 | EN", "brainBanner", f"v{reverie.__version__}"):
             assert tok in hud_text, f"ui_hud.html missing {tok!r}"
 
         # Verify bilingual Win32TraySupervisor(enable_native_gui_menu=True)
@@ -502,6 +503,128 @@ def check_5_oss_release_readiness_suite() -> None:
     print("[PASS] Check 5: Suite #12 (test_oss_release_readiness.py) 4/4 PASS")
 
 
+def check_6_dark_combobox_contrast_and_headdress_sync() -> None:
+    """WP2 regression: verify dark TCombobox contrast >= 10:1 and headdress checkbox sync."""
+    from tkinter import ttk
+    from reverie.gui.native_gui import ReverieNativePartnerApp
+
+    def _rel_lum(hex_color: str) -> float:
+        h = str(hex_color).lstrip("#")
+        assert len(h) == 6, f"Expected #RRGGBB color, got {hex_color!r}"
+        vals = []
+        for idx in (0, 2, 4):
+            c = int(h[idx : idx + 2], 16) / 255.0
+            vals.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+    def _contrast(c1: str, c2: str) -> float:
+        l1, l2 = _rel_lum(c1), _rel_lum(c2)
+        hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+        return (hi + 0.05) / (lo + 0.05)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="reverie_s13_wp2_"))
+    try:
+        cfg = ReverieConfig.from_runtime_dir(
+            tmp_dir, port=0, engram_url="http://127.0.0.1:1"
+        )
+        daemon = ReverieDaemon(cfg, enable_background_loop=False, enable_sse_relay=False)
+        daemon.start()
+        gui = None
+        try:
+            gui = ReverieNativePartnerApp(
+                host="127.0.0.1",
+                port=daemon.bound_port,
+                runtime_dir=tmp_dir,
+                initial_lang="ja",
+                withdraw=True,
+                enable_sse_listener=False,
+            )
+            style = ttk.Style(gui.root)
+            fg = str(style.lookup("Dark.TCombobox", "foreground"))
+            fbg = str(style.lookup("Dark.TCombobox", "fieldbackground"))
+            arrow = str(style.lookup("Dark.TCombobox", "arrowcolor"))
+            ratio = _contrast(fg, fbg)
+            assert ratio >= 10.0, f"Dark.TCombobox contrast too low: {ratio:.2f} ({fg} on {fbg})"
+            assert arrow.lower() == "#38bdf8", f"Unexpected arrowcolor: {arrow!r}"
+
+            # Readonly map entries must keep high contrast
+            ro_entries = list(style.map("Dark.TCombobox", "fieldbackground"))
+            assert any(
+                "readonly" in tuple(str(s) for s in entry[:-1])
+                and str(entry[-1]).lower() in ("#0f172a", "#162235")
+                for entry in ro_entries
+            ), f"Missing dark readonly fieldbackground map: {ro_entries}"
+            for cb in (
+                gui.cmb_outfit,
+                gui.cmb_emotion,
+                gui.cmb_avatar_profile,
+                gui.cmb_render_mode,
+                gui.cmb_overlay_scale,
+            ):
+                assert str(cb.cget("style")) == "Dark.TCombobox"
+
+            # Headdress + Phase 8 TTS / overlay scale / reset widgets bilingual labels + <50ms switch
+            assert gui.chk_avatar_headdress.cget("text") == "カチューシャ"
+            assert gui.chk_tts_voice_enabled.cget("text") == "音声読み上げ (TTS)"
+            assert gui.chk_auto_mute_tts_in_game.cget("text") == "ゲーム中は自動消音"
+            assert gui.lbl_overlay_scale.cget("text") == "サイズ:"
+            assert gui.btn_overlay_reset_pos.cget("text") == "位置リセット"
+
+            en_ms = gui.set_language("en", persist=False, broadcast_server=False)
+            assert en_ms < 50.0, f"JA->EN switch took {en_ms:.2f} ms (>= 50 ms)"
+            assert gui.chk_avatar_headdress.cget("text") == "Headdress"
+            assert gui.chk_tts_voice_enabled.cget("text") == "Voice Speech (TTS)"
+            assert gui.chk_auto_mute_tts_in_game.cget("text") == "Auto-Mute TTS in Games"
+            assert gui.lbl_overlay_scale.cget("text") == "Scale:"
+            assert gui.btn_overlay_reset_pos.cget("text") == "Reset Position"
+
+            ja_ms = gui.set_language("ja", persist=False, broadcast_server=False)
+            assert ja_ms < 50.0, f"EN->JA switch took {ja_ms:.2f} ms (>= 50 ms)"
+            assert gui.chk_avatar_headdress.cget("text") == "カチューシャ"
+
+            gui._apply_ui_prefs_sync({"tts_voice_enabled": False, "auto_mute_tts_in_game": False})
+            assert gui.var_tts_voice_enabled.get() is False
+            assert gui.var_auto_mute_tts_in_game.get() is False
+            gui._apply_overlay_state({"running": True, "config": {"scale": 1.25, "locked": True}})
+            assert gui.var_overlay_scale.get() == "125%"
+
+            gui._apply_avatar_state_sync({"config": {"outfit": "hoodie", "headdress": False}})
+            assert gui.var_outfit.get() == "hoodie"
+            assert gui.var_headdress.get() is False
+            gui._apply_avatar_state_sync({"config": {"outfit": "maid", "headdress": True}})
+            assert gui.var_outfit.get() == "maid"
+            assert gui.var_headdress.get() is True
+
+            # Daemon /v1/avatar/config preserves explicit headdress=True across outfit change
+            code, res_cfg = _http_json(
+                daemon.base_url,
+                "/v1/avatar/config",
+                method="POST",
+                payload={"outfit": "hoodie", "headdress": True},
+            )
+            assert code == 200 and res_cfg["config"]["headdress"] is True
+
+            import psutil as _psutil
+            proc_mem = _psutil.Process(os.getpid()).memory_info()
+            priv_mb = getattr(proc_mem, "private", proc_mem.rss) / (1024 * 1024)
+            assert priv_mb < 45.0, f"Native GUI Private RAM {priv_mb:.1f} MB >= 45 MB"
+            t_close = time.perf_counter()
+            gui.close()
+            close_ms = (time.perf_counter() - t_close) * 1000.0
+            gui = None
+            assert close_ms < 100.0, f"Native GUI close() took {close_ms:.2f} ms (>= 100 ms)"
+            print(
+                f"[PASS] Check 6: Dark.TCombobox contrast {ratio:.1f}:1 (>=10:1), Phase 8 TTS/overlay controls "
+                f"(JA<->EN {max(en_ms, ja_ms):.1f}ms, close {close_ms:.1f}ms, RAM {priv_mb:.1f}MB)"
+            )
+        finally:
+            if gui is not None:
+                gui.close()
+            daemon.stop()
+    finally:
+        _rmtree_force(tmp_dir)
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -510,7 +633,8 @@ def main() -> int:
     check_3_headless_native_gui_lifecycle_and_ram()
     check_4_bilingual_tray_zero_leaks_and_html_i18n_guards()
     check_5_oss_release_readiness_suite()
-    print("=== Suite #13 (test_native_gui_and_i18n.py): 5/5 CHECKS PASS ===")
+    check_6_dark_combobox_contrast_and_headdress_sync()
+    print("=== Suite #13 (test_native_gui_and_i18n.py): 6/6 CHECKS PASS ===")
     return 0
 
 

@@ -56,6 +56,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         port=args.port,
         engram_url=args.engram_url,
         avatar_assets_dir=args.avatar_assets_dir or None,
+        enable_c_drive_floor_by_default=True,
     )
     daemon = ReverieDaemon(
         cfg,
@@ -104,6 +105,7 @@ def _cmd_tray(args: argparse.Namespace) -> int:
         port=args.port,
         engram_url=args.engram_url,
         avatar_assets_dir=args.avatar_assets_dir or None,
+        enable_c_drive_floor_by_default=True,
     )
     daemon = ReverieDaemon(
         cfg,
@@ -136,6 +138,16 @@ def _cmd_tray(args: argparse.Namespace) -> int:
                 flush=True,
             )
             return 1
+
+        # Auto-restore desktop mascot overlay if it was enabled before last exit (non-dry-run only)
+        if not bool(getattr(args, "headless_dry_run", False)):
+            try:
+                ov_cfg = (daemon.get_overlay_status().get("config") or {})
+                if bool(ov_cfg.get("enabled", False)):
+                    daemon.handle_overlay_action("open", spawn_process=True)
+            except Exception:
+                pass
+
         minimized = bool(getattr(args, "minimized", False))
         if not minimized:
             if getattr(args, "open_gui", False):
@@ -418,7 +430,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_policy = sub.add_parser("policy", help="Inspect or update live policy and temporary unlocks")
     p_policy.add_argument("--url", default=default_url)
-    p_policy.add_argument("--presence-mode", choices=["strict_silence", "companion_chat", "adaptive_learned"])
+    p_policy.add_argument(
+        "--presence-mode",
+        choices=["strict_silence", "silent_observer_rom", "murmur_observer", "companion_chat", "adaptive_learned"],
+    )
     p_policy.add_argument("--observation-mode", choices=["metadata_only", "ambient_screen_learn", "input_habit_and_assist"])
     p_policy.add_argument("--precheck-mode", choices=["cached_fast", "strict_live", "off"])
     p_policy.add_argument("--unlock-scope", default="")

@@ -599,6 +599,9 @@ class TurnTakingCallbackGate:
         now = time.monotonic() if now_mono is None else float(now_mono)
         if focus_state == "PRIVACY_SHIELD":
             return False, "privacy_shield"
+        mode = getattr(self.policy, "presence_mode", "")
+        if mode in ("silent_observer_rom", "murmur_observer"):
+            return False, f"{mode}_suppressed"
         if vad_active or bool(getattr(self.voice_relay, "vad_active", False)):
             return False, "vad_active"
         is_speaking = getattr(self.voice_relay, "is_speaking_active", None)
@@ -607,7 +610,7 @@ class TurnTakingCallbackGate:
         last_end = float(getattr(self.voice_relay, "last_speech_end_mono", 0.0) or 0.0)
         if last_end > 0.0 and (now - last_end) < self.min_turn_gap_sec:
             return False, "turn_gap_too_short"
-        if getattr(self.policy, "presence_mode", "") == "strict_silence":
+        if mode == "strict_silence":
             return False, "strict_silence_card_only"
         return True, "ready"
 
@@ -688,6 +691,8 @@ class TurnTakingCallbackGate:
     ) -> list[dict[str, Any]]:
         """保留中の完了コールバックを、条件が揃っていれば配信する。"""
         if focus_state == "PRIVACY_SHIELD":
+            return []
+        if getattr(self.policy, "presence_mode", "") in ("silent_observer_rom", "murmur_observer"):
             return []
         if self.pending_count() == 0:
             return []

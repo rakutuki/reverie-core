@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reverie-core"
-version = "0.3.2"
-description = "Zero-bloat resident conversational and adaptive partner AI orchestrating engram-kernel-ai v0.6.0 / v0.7.1"
+version = "0.8.0"
+description = "Zero-bloat resident conversational and adaptive partner AI orchestrating engram-kernel-ai v0.6.0 / v0.8.0"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -23,4 +23,4 @@ where = ["src"]
 include = ["reverie*"]
 
 [tool.setuptools.package-data]
-reverie = ["server/*.html"]
+reverie = ["server/*.html", "server/*.js"]

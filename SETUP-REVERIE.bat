@@ -25,7 +25,7 @@ goto parse_args
 :args_done
 
 echo ========================================================
-echo  reverie-core v0.3.2 Setup / Verification
+echo  reverie-core v0.8.0 Setup / Verification
 echo ========================================================
 
 if "%VERIFY_ONLY%"=="1" goto do_verify
@@ -109,6 +109,28 @@ if not exist "runtime\avatar.example.json" (
 
 if exist "runtime\avatar.local.json" (
     echo [INFO] Preserving existing runtime\avatar.local.json ^(untouched^).
+)
+
+if not exist "runtime\self_study.example.json" (
+    echo [INFO] Creating runtime\self_study.example.json ...
+    "%VENV_PY%" -c "import json, pathlib; p = pathlib.Path('runtime/self_study.example.json'); p.write_text(json.dumps({'enabled': False, 'study_roots': [], 'remote_ssh_roots': [], 'disk_min_free_gb': 100.0, 'disk_consolidate_free_gb': 115.0, 'vault_budget_mb': 2048.0, 'enforce_c_drive_floor': True, 'auto_study_on_idle': True, 'max_file_kb': 512, 'max_files_per_tick': 12}, indent=2) + '\n', encoding='utf-8')"
+) else (
+    echo [INFO] Keeping existing runtime\self_study.example.json.
+)
+
+if exist "runtime\self_study.local.json" (
+    echo [INFO] Preserving existing runtime\self_study.local.json ^(untouched^).
+)
+
+if not exist "runtime\multi_pc_mesh.example.json" (
+    echo [INFO] Creating runtime\multi_pc_mesh.example.json ...
+    "%VENV_PY%" -c "import json, pathlib; p = pathlib.Path('runtime/multi_pc_mesh.example.json'); p.write_text(json.dumps({'enabled': True, 'pc_monitor_url': 'http://127.0.0.1:8090', 'poll_interval_sec': 15.0, 'defer_ssh_when_remote_busy': True, 'remote_busy_gpu_pct': 75.0, 'remote_busy_cpu_pct': 85.0, 'allow_authenticated_lan_satellite': False, 'satellite_shared_token': ''}, indent=2) + '\n', encoding='utf-8')"
+) else (
+    echo [INFO] Keeping existing runtime\multi_pc_mesh.example.json.
+)
+
+if exist "runtime\multi_pc_mesh.local.json" (
+    echo [INFO] Preserving existing runtime\multi_pc_mesh.local.json ^(untouched^).
 )
 
 echo.

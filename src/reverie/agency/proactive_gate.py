@@ -93,6 +93,30 @@ class AdaptivePresenceEngine:
 
         with self._lock:
             fb = self._db.get_proposal_feedback(candidate.category)
+            aff = self._db.get_presence_affinity(candidate.app_exe, candidate.focus_state)
+            affinity_score = float(aff.get("affinity_score", 0.5))
+            decay_weight = _compute_decay_weight(fb)
+            score = (
+                float(candidate.utility)
+                * float(candidate.confidence)
+                * affinity_score
+                * decay_weight
+            )
+            details: dict[str, Any] = {
+                "presence_mode": mode,
+                "focus_state": candidate.focus_state,
+                "category": candidate.category,
+                "affinity_score": round(affinity_score, 4),
+                "decay_weight": round(decay_weight, 4),
+                "score": round(score, 4),
+            }
+
+            if mode == "silent_observer_rom":
+                return False, {**details, "reason": "silent_observer_rom_suppressed"}
+
+            if mode == "murmur_observer":
+                return False, {**details, "reason": "murmur_observer_suppressed"}
+
             snoozed_until = float(fb.get("snoozed_until", 0.0))
             if snoozed_until > ts:
                 return False, {
@@ -112,24 +136,6 @@ class AdaptivePresenceEngine:
                     "presence_mode": mode,
                     "remaining_sec": round(remaining, 3),
                 }
-
-            aff = self._db.get_presence_affinity(candidate.app_exe, candidate.focus_state)
-            affinity_score = float(aff.get("affinity_score", 0.5))
-            decay_weight = _compute_decay_weight(fb)
-            score = (
-                float(candidate.utility)
-                * float(candidate.confidence)
-                * affinity_score
-                * decay_weight
-            )
-            details: dict[str, Any] = {
-                "presence_mode": mode,
-                "focus_state": candidate.focus_state,
-                "category": candidate.category,
-                "affinity_score": round(affinity_score, 4),
-                "decay_weight": round(decay_weight, 4),
-                "score": round(score, 4),
-            }
 
             if mode == "strict_silence":
                 if candidate.focus_state in (IMMERSIVE_LOCK, DEEP_FLOW):

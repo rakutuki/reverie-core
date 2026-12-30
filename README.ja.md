@@ -2,7 +2,7 @@
 
 # reverie-core
 
-![version](https://img.shields.io/badge/version-v0.3.2%20Public%20Beta-blue) ![license](https://img.shields.io/badge/license-Apache--2.0-green) ![deps](https://img.shields.io/badge/deps-stdlib%20%2B%20psutil-lightgrey)
+![version](https://img.shields.io/badge/version-v0.8.0%20Public%20Beta-blue) ![license](https://img.shields.io/badge/license-Apache--2.0-green) ![deps](https://img.shields.io/badge/deps-stdlib%20%2B%20psutil-lightgrey)
 
 **あなただけの本当の秘書、アシスタント、そして相棒を作ろう！** — 開発・調べ物・日常作業の傍らで負荷ゼロで寄り添い、50 Hz 2.5D 口パク会話と裏調査を同時進行しながら記憶をローカルで育てる 27 MB 常駐パートナー AI（`engram-kernel-ai` 連携）。
 
@@ -18,7 +18,7 @@
 
 1. **セットアップ** — `SETUP-REVERIE.bat` を実行します。ワンクリックで何度実行しても安全（冪等）で、`.venv` の作成または再利用、`psutil` と `reverie-core` のインストール、Git 追跡外の `runtime/` と `runtime/avatar.example.json` の準備まで行います。
 2. **プレビュー** — `PREVIEW-REVERIE-DEMO.bat` を実行すると、単体のブラウザプレビュー（`/avatar` と `/ui`）が即座に開きます。内蔵プロシージャル 2D アバターと、1 クリックの **Test 50Hz Lip-Sync Demo** を試せます。`engram-kernel-ai` の `:18080` が未導入でも動作し、`:18080` が起動すると自動で接続します。
-3. **ペアリングと常駐** — `engram-kernel-ai`（`:18080` 上の `v0.6.0` / `v0.7.1`、48 TOPS NPU）を導入し、`START-REVERIE-TRAY.bat` を起動します。ゼロコンソールの Win32 トレイ常駐と、ブラウザ不要で `< 0.2秒` 起動する **ネイティブ常駐パートナー GUI**（開いている間 `~20〜30 MB`、閉じてトレイに戻すと **`0 MB` 解放**、`:18080` NPU 起動進捗のライブ表示、日英リアルタイム同期切替）が利用できます。管理画面はいつでも `OPEN-REVERIE-GUI.bat` から再表示できます。
+3. **ペアリングと常駐** — `engram-kernel-ai`（`:18080` 上の `v0.6.0` / `v0.8.0`、48 TOPS NPU）を導入し、`START-REVERIE-TRAY.bat` を起動します。ゼロコンソールの Win32 トレイ常駐と、ブラウザ不要で `< 0.2秒` 起動する **ネイティブ常駐パートナー GUI**（開いている間 `~20〜30 MB`、閉じてトレイに戻すと **`0 MB` 解放**、`:18080` NPU 起動進捗のライブ表示、日英リアルタイム同期切替）が利用できます。管理画面はいつでも `OPEN-REVERIE-GUI.bat` から再表示できます。
 
 ```powershell
 cd <WORKSPACE_ROOT>\reverie-core
@@ -26,6 +26,7 @@ cd <WORKSPACE_ROOT>\reverie-core
 .\PREVIEW-REVERIE-DEMO.bat     # 2. 単体 2.5D アバタープレビュー (:18090)
 .\START-REVERIE-TRAY.bat       # 3. トレイ常駐＋ネイティブ GUI（無表示起動は --minimized）
 .\OPEN-REVERIE-GUI.bat         # 4. ネイティブ管理画面をいつでも開く（閉じると UI RAM 0 MB）
+.\OPEN-REVERIE-OVERLAY.bat     # 5. Win32 ピクセル透過・マウス貫通デスクトップマスコット（Alt+Shift+L ロック）
 ```
 
 > ポート規約: `:18080` = `engram-kernel-ai`、`:18090` = `reverie-core`。`:8080` は上位デスクトップ LLM（`<LAN_UPSTREAM_HOST>:8080`）用の予約で、ローカルにはバインドしません。
@@ -52,7 +53,13 @@ cd <WORKSPACE_ROOT>\reverie-core
 ## アーキテクチャのハイライト
 
 - **ゼロ・ブロート**: `stdlib + psutil` のみ。LangChain、Vector DB デーモン、Electron、Web フレームワークは使いません。常駐 Private RAM は **`26.65 MB`**、アイドル CPU は **`0.00%`** です。
-- **ブラウザ不要ネイティブ常駐 GUI（`v0.3.2`）**: `tkinter/ttk` 製のダークスレート管理画面（表示中 `~20〜30 MB`、閉じると **`0 MB` へ完全解放**してトレイ常駐を継続）。`:18080` NPU ロード進捗の 3 状態ライブ表示（`engram_loading` / `paired_online` / `standalone_demo`）、2.5D `/avatar` の 1 クリック起動、およびネイティブ GUI・トレイ・`/avatar`・`/hud` 間でリアルタイム同期する **`日本語 ⇄ English`** 切替を備えます。
+- **Engram TTS 音声発話 × 透過マスコット / Stage 50Hz 5母音口パク・吹き出し完全連動 ＆ マスコット座標・スケール・ロック永続化（`v0.8.0`）**: `engram-kernel-ai`（`:18080`）の WinRT TTS 音声読み上げ、`< 1 ms` 決定論的 50 Hz 5母音（`aa/ii/uu/ee/oo/sil`）フォールバック口パク生成器、およびリアルタイム返信吹き出しを透過デスクトップマスコット・`/avatar` ステージ・`/hud` 間で完全同期。永続音声設定（`tts_voice_enabled` / `auto_mute_tts_in_game`）と `POST /v1/voice/stop`（`Alt+Shift+X`）即時閉口に対応します。透過マスコットは負座標サブモニタ対応のマルチモニタ安全クランプ付きで保存座標・足元基準スケール（`50%〜150%`）・不透明度・ロック状態を自動復元し、右クリックメニューおよび Native GUI からサイズ変更・位置リセット・TTS 切替を行えます。
+- **Win32 ピクセル透過マウス貫通デスクトップマスコット ＆ 2.5D 第一級継続／ゼロ CDN WebGL2 3D VRM マルチモデル切替（`v0.7.4`）**: 追加依存ゼロのフレームレス 8-bit 透過マスコット（`OPEN-REVERIE-OVERLAY.bat`、表示中 `< 35 MB`・非表示時 `0 MB`・`ΔGDI == 0, ΔUSER == 0`）が 2.5D レイヤーまたは 2D プロシージャル＋Phase 6 `ambient_murmur` 実況吹き出しをデスクトップ上へ直接描画。**`Alt+Shift+L`**（または GUI／トレイ／チャット）で `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` を適用すると、**キャラクター上のクリック・ドラッグ・ホイールが 100% 背後アプリや 3D ゲームへ貫通**し、マウス接近時は自動で半透明退避（`alpha 255 -> 72`）します。さらに GUI ダイアログから複数の 2.5D フォルダや `.vrm`/`.glb` ファイルをワンクリック登録・切替でき（生 OS パス非露出）、軽量な `layered_25d` を `"auto"` 既定優先に保ちつつ `vrm_3d` 選択時のみゼロ CDN ローカル WebGL2 VRM 0.x/1.0 ランタイム（`/v1/avatar/vrm_runtime.js`）を遅延起動、3D ゲーム稼働時は自動で `layered_25d (12 fps)` へ省電力退避します。
+- **微細ジャンル分類・マイクロシャード `.aimod` 分割ローテーション ＆ 2段ピンポイント想起（`v0.6.0`）**: GPU 負荷ゼロの決定論的分類器（`ai_llm` / `gamedev_3d` / `app_web` / `system_ops` / `writing_docs` / `data_schema` / `general`）でローカル＋SSH の大規模コーパスをマイクロシャード（`reverie.rom.<root_slug>.<genre>.<project_tag>.s<NN>.aimod`、上限 40 ファイル / 96K 文字）へ自動分割し、SQLite FTS5＋CJK バイグラム索引による 10 ms 未満の高速想起（`GET /v1/memory/recall`, `GET /v1/memory/taxonomy`）を `/v1/chat` へスクラブ注入します。
+- **無音テキスト実況つぶやき学習モード（`murmur_observer`）＆ 行動答え合わせ学習（`v0.6.0`）**: 第 5 プレゼンスモード `"murmur_observer"` では能動 TTS 音声とフォーカス奪取ポップアップを物理的に `0` 件へロックしたまま、自己学習進捗とマルチ PC 行動変化を 1 行テキストつぶやき（`ambient_murmur`）として Native GUI・`/avatar`・`/hud` へ配信。`[合ってる]` / `[訂正する]` ボタンや自然なチャット返答から `workflow.confirmed_activities` を継続学習します。
+- **エージェント不要 SSH 読み取り専用リモート自己学習 ＆ 自宅 LAN マルチ PC 横断メッシュ（`v0.5.0`）**: リモート PC（Windows 11 デスクトップ PC や Ubuntu 機）へ新規常駐ソフトを入れずに、標準 OpenSSH（`ssh.exe`, `BatchMode=yes`, `ConnectTimeout=2`）＋ Stdin 読み取り専用インスペクタで相手機変更 `0 bytes` のまま差分学習します（相手機スリープ時は約 `2 秒` で無音スキップ・ローカル C ドライブ `100.0 GB` ハードフロア厳守）。さらに `pc-monitor`（`127.0.0.1:8090`, `GET` 専用）と任意導入の Bearer 認証付き `reverie-satellite` を統合し、デスクトップ PC が 3D ゲーム／高 GPU 負荷（`gpu_util >= 75%`）の間は SSH 走査を自動待機します。将来のローカル `.vrm`/`.glb` 接続に備えた検証メタデータ（`GET /v1/avatar/vrm_meta`）も備えます。
+- **応答なし読み取り専用 ROM 自己学習 ＆ C ドライブ `100.0 GB` ハードフロア保護（`v0.4.1`）**: `silent_observer_rom`（`ROM自己学習`）を選ぶと能動通知・声かけを物理的に `0` 件へ抑止したまま、ワークスペース全体・`<USER_HOME>`・ドライブ全体を含む広域フォルダを厳格な読み取り専用（`open(..., "rb")`・Windows／認証情報／`AppData`／キャッシュ／`runtime` の $O(1)$ 自動スキップ・サブフォルダ均等ラウンドロビン巡回・秘密情報および `<USER_HOME>` 全文スクラブ）で差分学習し、キーロガー／生クリップボード監視なしで作業習慣・嗜好プロファイルを非公開 `.aimod` に蓄積します。二段ディスク保護（`115.0 GB` `CONSOLIDATE` → `100.0 GB` `STORAGE_FLOOR_FREEZE`）により C ドライブ空き容量 `100.0 GB` 未満では新規書込を `0 bytes` に物理凍結し、Native GUI Tab 3（`記憶・自己学習`）から 1 クリックで個別忘却（Right to Forget）できます。
+- **ブラウザ不要ネイティブ常駐 GUI（`v0.5.0`）**: `tkinter/ttk` 製のダークスレート管理画面（表示中 `~20〜30 MB`、閉じると **`0 MB` へ完全解放**してトレイ常駐を継続）。`:18080` NPU ロード進捗の 3 状態ライブ表示（`engram_loading` / `paired_online` / `standalone_demo`）、C ドライブ `100.0 GB` 保護フロアメーター＆ローカル／SSH 統合記憶インスペクタ（Tab 3）、自宅 LAN マルチ PC メッシュ表示（Tab 4）、2.5D `/avatar` の 1 クリック起動、およびネイティブ GUI・トレイ・`/avatar`・`/hud` 間でリアルタイム同期する **`日本語 ⇄ English`** 切替を備えます。
 - **三層脳 ＋ 非同期デュアルブレイン（System-1 / System-2）**: Layer 0 は知覚とプライバシー、Layer 1 は常駐海馬・文単位ストリーミング TTS・`P0/P1/P2` プリエンプション（`P2 -> P0` 実測 **`38.82 ms`**）、Layer 2 は `TurnTakingCallbackGate` を備えた非同期裏ワーカーです。重い依頼には NPU が即座に相槌を返し、調査は裏ワーカーが進めます。
 - **可変プライバシー**: `cached_fast` 事前検査は **`0.004 ms`**。口頭／チャットでの TTL 付き一時アンロック `grant_temporary_unlock(scope, ttl_sec)` に対応し、長期 `.aimod` への書き込み前に機密情報をスクラブします。
 - **2.5D アバターステージ**（`/avatar`）: 50 Hz の `tts_speech_chunk`（`rms_envelope_50hz` ＋ `viseme_peaks`）によるリップシンク、5 母音、独立した虹彩視線、2 次バネ髪物理、衣装切替、内蔵プロシージャル 2D フォールバック、3D ゲーム前面時の **12 fps 省電力モード**を備えます。
@@ -69,7 +76,8 @@ cd <WORKSPACE_ROOT>\reverie-core
 | `Alt+Shift+R` | クイックチャット |
 | `Alt+Shift+Q` | 画面に質問 |
 | `Alt+Shift+X` | Barge-In／TTS 停止 |
-| `Alt+Shift+A` | `/avatar` ステージを開く |
+| `Alt+Shift+A` | 透過デスクトップマスコット表示 / 非表示（または `/avatar` ステージ） |
+| `Alt+Shift+L` | マスコット貫通ロック切替（`WS_EX_TRANSPARENT`） |
 
 ---
 
@@ -110,16 +118,20 @@ await foreach (ReverieSseEvent evt in client.SubscribeEventsAsync(replay: 0, ct:
 | Phase 2 | `v0.2.0` | 完了 | 文単位ストリーミング TTS、`P2 -> P0` プリエンプション、非同期デュアルブレイン、1 クリック承認アクション＋ロールバック |
 | Phase 3 | `v0.3.0` | 完了 | 2.5D アバターステージ、ゼロコンソール Win32 トレイ＋ホットキー、インクリメンタル `BuildLogWatcher`、C# ゲーム・アプリ連携 SDK |
 | Phase 3.1 | `v0.3.1` | 完了 | Apache-2.0 公開、ワンクリックセットアップ、単体デモプレビュー、日英ドキュメント、公開用エクスポート検査 |
-| Phase 3.2 | `v0.3.2` | **現行版** | ブラウザ不要ダークスレート・ネイティブ GUI（閉じると `0 MB` 解放）、`:18080` NPU 起動進捗、日英リアルタイム同期 UI |
-| Phase 4 | `v0.4.0` | 計画中 | `silent_observer_rom`: 読み取り専用のインクリメンタルな知識・嗜好学習を `.aimod` に蓄積、記憶インスペクタ UI |
-| Phase 5 | `v0.5.0` | 計画中 | 自宅 LAN のマルチ PC コンテキストメッシュ、3D VRM 身体のドロップイン接続 |
+| Phase 3.2 | `v0.3.2` | 完了 | ブラウザ不要ダークスレート・ネイティブ GUI（閉じると `0 MB` 解放）、`:18080` NPU 起動進捗、日英リアルタイム同期 UI |
+| Phase 4 | `v0.4.0` | 完了 | `silent_observer_rom` 読み取り専用 ROM 自己学習＆嗜好プロファイリング、C ドライブ `100.0 GB` `STORAGE_FLOOR_FREEZE` 保護、Native GUI 記憶インスペクタ（1 クリック忘却） |
+| Phase 4.1 | `v0.4.1` | 完了 | 広域学習フォルダ登録（ワークスペース・`<USER_HOME>`・ドライブ全体）、保護／キャッシュ枝 $O(1)$ 自動スキップ、偏り防止サブフォルダ均等ラウンドロビン巡回＆ドメイン抽出 |
+| Phase 5 | `v0.5.0` | 完了 | エージェント不要 SSH 読み取り専用リモート自己学習（Windows Desktop / Ubuntu）、自宅 LAN マルチ PC 横断メッシュ（`pc-monitor` `:8090`＋ゲーム時 SSH 自動待機＋`reverie-satellite`）、Tab 3/4 GUI＆3D VRM 準備フック |
+| Phase 6 | `v0.6.0` | 完了 | 微細ジャンル分類・マイクロシャード `.aimod` 分割ローテーション・FTS5＋CJK バイグラム 2段ピンポイント想起（`/v1/chat` 注入）＆無音テキスト実況つぶやき学習モード（`murmur_observer`）・行動答え合わせ学習 |
+| Phase 7 | `v0.7.4` | 完了 | Win32 ピクセル透過マウス貫通デスクトップマスコット（`WS_EX_TRANSPARENT`＋`Alt+Shift+L`＋ホバー半透明化＋実況吹き出し）、2.5D/3D VRM マルチモデル切替＆ステージパン／ズーム、高コントラスト暗色コンボボックス、細粒度ブラウザ行動つぶやき、Engram 高速スキップ遮断器 |
+| Phase 8 | `v0.8.0` | **現行版** | Engram TTS 音声発話 × 透過マスコット / Stage 50Hz 5母音口パク・返信吹き出し完全連動、永続音声＆ゲーム自動消音ポリシー、`POST /v1/voice/stop`（`Alt+Shift+X`）即時閉口、マルチモニタ安全復元付きマスコット座標・足元基準スケール・ロック永続化＆右クリック／GUI 操作 |
 
 ---
 
 ## ドキュメント
 
 - [`GEMINI.md`](./GEMINI.md): プロジェクト憲法、可変ポリシー、Mod 安全境界
-- [`docs/00_MASTER_ARCHITECTURE.md`](./docs/00_MASTER_ARCHITECTURE.md): 全体アーキテクチャ設計書（Phase 1〜5）
+- [`docs/00_MASTER_ARCHITECTURE.md`](./docs/00_MASTER_ARCHITECTURE.md): 全体アーキテクチャ設計書（Phase 1〜7）
 - [`docs/results/PHASE1_V05_SENSORY_MVP_AUDIT.md`](./docs/results/PHASE1_V05_SENSORY_MVP_AUDIT.md): Phase 1 監査レポート
 - [`docs/results/PHASE2_V06_DUAL_BRAIN_AUDIT.md`](./docs/results/PHASE2_V06_DUAL_BRAIN_AUDIT.md): Phase 2 監査レポート
 - [`docs/results/PHASE3_AVATAR_TRAY_AND_SDK_AUDIT.md`](./docs/results/PHASE3_AVATAR_TRAY_AND_SDK_AUDIT.md): Phase 3 監査レポート

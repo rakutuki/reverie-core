@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Reverie — Ambient Companion HUD v0.3.2</title>
+<title>Reverie — Ambient Companion HUD v0.8.0</title>
 <style>
 :root {
   --bg: #0b0f1a;
@@ -304,7 +304,7 @@ details summary {
     <div class="brand">
       <span id="connDot" class="dot"></span>
       <span>Reverie</span>
-      <span class="badge ver">v0.3.2</span>
+      <span class="badge ver">v0.8.0</span>
       <span id="focusBadge" class="badge">MICRO_PAUSE</span>
       <span id="projectBadge" class="badge">project: -</span>
       <a href="/avatar" target="_blank" rel="noopener" class="btn sm" style="text-decoration:none;">🎭 Avatar Stage</a>
@@ -318,6 +318,8 @@ details summary {
     <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
       <div class="pill-group" role="group" aria-label="Presence Mode">
         <button class="pill" data-presence="strict_silence" type="button">Silent</button>
+        <button class="pill" data-presence="silent_observer_rom" type="button">Silent ROM</button>
+        <button class="pill" data-presence="murmur_observer" type="button">Murmur</button>
         <button class="pill" data-presence="companion_chat" type="button">Chat &amp; Game</button>
         <button class="pill active" data-presence="adaptive_learned" type="button">Adaptive</button>
       </div>
@@ -1141,8 +1143,16 @@ details summary {
           applyHudLang(d.lang);
           return;
         }
-        if (nm === "tts_speech_chunk") { onChunk(d); return; }
-        if (nm === "stop_tts" || nm === "barge_in" || nm === "tts_stopped") { flushLip(); return; }
+        if (nm === "ambient_murmur") {
+          const pcLbl = d.pc_label || d.pc_target || "notebook";
+          const mTxt = String(d.murmur_text || "").trim();
+          if (mTxt) {
+            document.getElementById("captionLine").textContent = "[" + pcLbl + "] " + mTxt;
+          }
+          return;
+        }
+        if (nm === "tts_speech_chunk" || nm === "tts_speech") { onChunk(d); return; }
+        if (nm === "tts_stop" || nm === "stop_tts" || nm === "barge_in" || nm === "tts_stopped") { flushLip(); return; }
         if (P2_EVENTS.indexOf(nm) >= 0) { onP2(nm, d); return; }
         if (d.committed_text || d.provisional_text || d.speech_text) {
           document.getElementById("captionLine").textContent =
@@ -1166,8 +1176,8 @@ details summary {
     ["message", "hud_relay", "hud_event", "screen_query", "ambient_screen_digest",
      "screen_translate", "tts_speech", "live_caption",
      "translate", "partner_reply", "ambient_proposal", "state_change",
-     "policy_change", "privacy_unlock_change", "sleep_consolidated", "build_log_error",
-     "avatar_state_change", "tts_speech_chunk", "stop_tts", "barge_in", "tts_stopped", "ui_prefs_updated"].concat(P2_EVENTS).forEach((t) => {
+     "policy_change", "privacy_unlock_change", "sleep_consolidated", "build_log_error", "ambient_murmur",
+     "avatar_state_change", "tts_speech_chunk", "tts_stop", "stop_tts", "barge_in", "tts_stopped", "ui_prefs_updated"].concat(P2_EVENTS).forEach((t) => {
       es.addEventListener(t, onPayload);
     });
     es.onerror = () => {

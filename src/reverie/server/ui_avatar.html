@@ -12,8 +12,9 @@ body.bg-dark{background:radial-gradient(120% 90% at 50% 20%,#1b2236 0%,#0b0e16 7
 body.bg-transparent{background:transparent}
 body.bg-green{background:#00b140}
 body.bg-blue{background:#0047ff}
-#stageWrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
-#stageCanvas{height:100%;width:100%;object-fit:contain;display:block}
+#stageWrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;cursor:grab;touch-action:none}
+#stageWrap.dragging{cursor:grabbing}
+#stageCanvas,#vrmCanvas{height:100%;width:100%;display:block;touch-action:none}
 #toolbar{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;padding:6px 10px;border:1px solid var(--line);border-radius:12px;background:var(--glass);backdrop-filter:blur(8px);max-width:96vw;z-index:5}
 #toolbar label{display:flex;align-items:center;gap:4px;color:var(--mut);font-size:12px}
 select,input[type=text],button,a.btn{font:inherit;color:var(--fg);background:rgba(255,255,255,.07);border:1px solid var(--line);border-radius:8px;padding:4px 8px;outline:none}
@@ -28,6 +29,10 @@ select:focus,input:focus,button:focus-visible{border-color:var(--acc)}
 .badge.ok{color:#8be6a8}
 #subtitle{position:fixed;left:50%;bottom:78px;transform:translateX(-50%);max-width:min(720px,92vw);padding:9px 16px;border-radius:16px;background:rgba(14,18,28,.82);border:1px solid var(--line);font-size:15px;line-height:1.5;text-align:center;z-index:4;pointer-events:none;transition:opacity .25s;white-space:pre-wrap}
 #subtitle[hidden]{display:block;opacity:0}
+#murmurBubble{position:fixed;top:60px;right:14px;max-width:min(380px,86vw);padding:10px 14px;border-radius:16px;background:rgba(16,22,36,.84);border:1px solid rgba(154,196,255,.38);backdrop-filter:blur(10px);font-size:13px;line-height:1.45;color:#eef4ff;z-index:6;display:flex;align-items:center;gap:8px;box-shadow:0 8px 24px rgba(0,0,0,.35);transition:opacity .3s ease}
+#murmurBubble[hidden]{display:none!important}
+#murmurConfirmBtn{flex:0 0 auto;border:1px solid rgba(154,196,255,.45);background:rgba(122,162,255,.18);color:#eef4ff;border-radius:10px;padding:3px 8px;cursor:pointer;font-size:12px}
+#murmurConfirmBtn:hover{background:rgba(122,162,255,.35)}
 #chatBar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);display:flex;gap:6px;width:min(720px,94vw);padding:6px;border:1px solid var(--line);border-radius:14px;background:var(--glass);backdrop-filter:blur(8px);z-index:5}
 #chatInput{flex:1;min-width:0;user-select:text}
 body.clean #toolbar,body.clean #chatBar,body.clean #badges{display:none}
@@ -37,7 +42,7 @@ body.clean #subtitle{bottom:26px}
 </style>
 </head>
 <body class="bg-dark">
-<div id="stageWrap"><canvas id="stageCanvas" width="832" height="1248"></canvas></div>
+<div id="stageWrap"><canvas id="stageCanvas" width="832" height="1248"></canvas><canvas id="vrmCanvas" width="832" height="1248" hidden></canvas></div>
 <div id="badges">
   <span class="badge" id="badgeMode">procedural_2d</span>
   <span class="badge" id="badgeBrain">Brain: checking...</span>
@@ -45,7 +50,9 @@ body.clean #subtitle{bottom:26px}
   <span class="badge" id="badgeLink">link: connecting</span>
 </div>
 <div id="subtitle" hidden></div>
+<div id="murmurBubble" hidden><span id="murmurText"></span><button id="murmurConfirmBtn" type="button" title="Confirm">👍</button></div>
 <div id="toolbar">
+  <label><span id="lblProfile">Model</span> <select id="selProfile"></select></label>
   <label><span id="lblOutfit">Outfit</span> <select id="selOutfit"></select></label>
   <label><span id="lblBg">BG</span> <select id="selBg">
     <option value="dark">dark</option><option value="transparent">transparent</option>
@@ -53,7 +60,8 @@ body.clean #subtitle{bottom:26px}
   <label><input type="checkbox" id="chkHead" checked> <span id="lblHead">Headdress</span></label>
   <label><span id="lblMode">Mode</span> <select id="selMode">
     <option value="auto">auto</option><option value="layered_25d">layered_25d</option>
-    <option value="procedural_2d">procedural_2d</option></select></label>
+    <option value="procedural_2d">procedural_2d</option><option value="vrm_3d">vrm_3d</option></select></label>
+  <button type="button" id="btnResetView" title="Reset position and zoom (double-click stage)">Reset View</button>
   <button type="button" id="btnDemo" title="Trigger standalone 50Hz lip-sync demo">Test 50Hz Lip-Sync Demo</button>
   <button type="button" id="btnLang" title="Toggle JA / EN">日本語 | EN</button>
   <a class="btn" href="/hud" id="lnkHud">HUD</a>
@@ -74,30 +82,35 @@ const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const lerp = (a, b, t) => a + (b - a) * t;
 const damp = (rate, dt) => 1 - Math.exp(-rate * dt);
 const cv = $("stageCanvas"), ctx = cv.getContext("2d");
+const vrmCv = $("vrmCanvas");
 const eb = document.createElement("canvas"), ectx = eb.getContext("2d");
 const CW = 832, PH = 1248;
 const SCR_W = 1920, SCR_H = 1080;
 const OUTFITS = ["maid", "hoodie", "yukata", "navy_dress", "fantasy", "bikini"];
 const BGS = ["dark", "transparent", "green", "blue"];
-const MODES = ["auto", "layered_25d", "procedural_2d"];
+const MODES = ["auto", "layered_25d", "procedural_2d", "vrm_3d"];
 
 /* ===== app state ===== */
 const A = {
-  mode: "procedural_2d", layeredAvail: false, layers: [], rig: {}, power: false,
+  mode: "procedural_2d", layeredAvail: false, vrmAvail: false, vrmUrl: "",
+  resolvedProfile: "", layers: [], rig: {}, profiles: [], power: false, overlay: false,
   lang: (navigator.language || "").toLowerCase().startsWith("ja") ? "ja" : "en",
   brainState: "standalone_demo",
-  cfg: { outfit: "maid", background: "dark", headdress: true, mode: "auto" }
+  cfg: { profile: "", outfit: "maid", background: "dark", headdress: true, choker: true, mode: "auto" }
 };
+const VIEW = { x: 0, y: 0, z: 1 };
 const I18N = {
   ja: {
-    outfit: "衣装", bg: "背景", head: "髪飾り", mode: "描画",
+    profile: "モデル", outfit: "衣装", bg: "背景", head: "髪飾り", mode: "描画",
+    reset: "位置リセット",
     demo: "50Hz 口パクデモ発話", langBtn: "日本語 | EN", hud: "HUD",
     ph: "話しかける... (H: クリーン表示)", send: "送信", screen: "画面に質問", stop: "発話停止",
     power: "省電力 12fps", paired: "連携中 :18080", loading: "NPU起動中...", standalone: "単体デモ",
     live: "SSE: 接続中", retry: "SSE: 再接続中"
   },
   en: {
-    outfit: "Outfit", bg: "BG", head: "Headdress", mode: "Mode",
+    profile: "Model", outfit: "Outfit", bg: "BG", head: "Headdress", mode: "Mode",
+    reset: "Reset View",
     demo: "Test 50Hz Lip-Sync Demo", langBtn: "EN | 日本語", hud: "HUD",
     ph: "Say something... (H: clean mode)", send: "Send", screen: "Screen Ask", stop: "Barge-In",
     power: "POWER SAVER 12fps", paired: "Brain :18080 Online", loading: "Brain NPU Loading...", standalone: "Standalone Demo",
@@ -108,10 +121,12 @@ function applyLang(lang) {
   A.lang = lang === "ja" ? "ja" : "en";
   document.documentElement.lang = A.lang;
   const s = I18N[A.lang];
+  $("lblProfile").textContent = s.profile;
   $("lblOutfit").textContent = s.outfit;
   $("lblBg").textContent = s.bg;
   $("lblHead").textContent = s.head;
   $("lblMode").textContent = s.mode;
+  $("btnResetView").textContent = s.reset;
   $("btnDemo").textContent = s.demo;
   $("btnLang").textContent = s.langBtn;
   $("lnkHud").textContent = s.hud;
@@ -179,7 +194,15 @@ function hideSub() { subEl.hidden = true; subSpeech = false; subHideAt = 0; }
 
 /* ===== image cache ===== */
 const C = {}, PR = {};
-const assetUrl = f => "/v1/avatar/assets/" + encodeURIComponent(f);
+const assetUrl = f => "/v1/avatar/assets/" + encodeURIComponent(f) + (A.resolvedProfile ? "?p=" + encodeURIComponent(A.resolvedProfile) : "");
+function clearImgCache() {
+  for (const k in C) delete C[k];
+  for (const k in PR) delete PR[k];
+  ofCache = {};
+  layersP = null;
+  LY.ok = false;
+  LY.face = null;
+}
 function loadImg(f) {
   if (!f) return Promise.resolve(null);
   if (PR[f]) return PR[f];
@@ -198,12 +221,22 @@ function im(f) {
   return null;
 }
 const norm = f => String(f).split("/").pop().replace(/\.png$/i, "").replace(/^\d+[a-z]?_/i, "").toLowerCase();
+const normOutfit = f => norm(f).replace(/^outfit_\d+_/i, "outfit_");
 function resolve(cands) {
   const L = A.layers;
   if (!L.length) return cands[0] + ".png";
-  for (const n of cands) { const h = L.find(f => norm(f) === n); if (h) return h; }
-  for (const n of cands) { const h = L.find(f => norm(f).includes(n)); if (h) return h; }
+  for (const n of cands) { const h = L.find(f => norm(f) === n || normOutfit(f) === n); if (h) return h; }
+  for (const n of cands) { const h = L.find(f => norm(f).includes(n) || normOutfit(f).includes(n)); if (h) return h; }
   return null;
+}
+function rigLayer(key, cands) {
+  const m = A.rig && A.rig.layers;
+  if (m && typeof m[key] === "string" && m[key]) {
+    if (!A.layers.length || A.layers.includes(m[key])) return m[key];
+    const ci = A.layers.find(f => f.toLowerCase() === m[key].toLowerCase());
+    if (ci) return ci;
+  }
+  return resolve(cands);
 }
 const FX = {
   sclera: "03a_sclera.png", iris: "03b_iris.png", lashO: "04_eyelashes_open.png",
@@ -220,15 +253,35 @@ function rigPt(n, d) {
   const a = Array.isArray(pv) ? pv : (A.rig && A.rig[n]);
   return Array.isArray(a) && a.length >= 2 && isFinite(a[0]) && isFinite(a[1]) ? [+a[0], +a[1]] : d;
 }
+function bodyFile(o) {
+  const spec = A.rig && A.rig.outfits && A.rig.outfits[o];
+  if (spec && typeof spec.body_key === "string") {
+    const f = rigLayer(spec.body_key, [spec.body_key]);
+    if (f) return f;
+  }
+  return o === "bikini" ? (LY.f.bodyBik || LY.f.bodyMin) : (LY.f.bodyMin || LY.f.bodyCam);
+}
+function outfitFile(o) {
+  if (o in ofCache) return ofCache[o];
+  const spec = A.rig && A.rig.outfits && A.rig.outfits[o];
+  if (spec && Object.prototype.hasOwnProperty.call(spec, "overlay_key")) {
+    const ok = spec.overlay_key;
+    ofCache[o] = (typeof ok === "string" && ok) ? rigLayer(ok, [ok, "outfit_" + o]) : null;
+    return ofCache[o];
+  }
+  const short = o === "navy_dress" ? ["outfit_navy", "outfit_navy_dress"] : ["outfit_" + o];
+  ofCache[o] = resolve(short);
+  return ofCache[o];
+}
 function ensureLayers() {
   if (layersP) return layersP;
   layersP = (async () => {
-    const faceF = resolve(["head_face"]);
+    const faceF = rigLayer("head_face", ["head_face"]);
     const face = await loadImg(faceF);
     if (!face) return false;
     LY.face = face; LY.w = face.naturalWidth; LY.h = face.naturalHeight;
-    const u = LY.w / 832;               /* rig space 1664x2496 -> u = IMG_W / 832 */
-    LY.k = u / 2;                       /* factor from rig coordinates to image pixels */
+    const rigW = Number(A.rig && A.rig.canvas_width) || 1664;
+    LY.k = LY.w / rigW;
     LY.pv = {
       neck: rigPt("neck", [832, 539]), foot: rigPt("foot", [832, 2346]),
       back: rigPt("back_hair", [832, 460]), sl: rigPt("side_hair_l", [706, 405]),
@@ -236,31 +289,181 @@ function ensureLayers() {
       il: rigPt("iris_l", [769, 400]), ir: rigPt("iris_r", [891, 399])
     };
     LY.f = {
-      hairB: resolve(["hair_back", "back_hair", "hair_rear"]),
-      hairL: resolve(["hair_side_l", "hair_side_left", "side_hair_l", "side_hair_left"]),
-      hairR: resolve(["hair_side_r", "hair_side_right", "side_hair_r", "side_hair_right"]),
-      bodyMin: resolve(["body_minimal"]), bodyBik: resolve(["body_bikini"])
+      hairB: rigLayer("back_hair", ["back_hair", "hair_back", "hair_rear"]),
+      bangs: rigLayer("bangs", ["bangs", "front_hair"]),
+      hairL: rigLayer("side_hair_l", ["side_hair_l", "hair_side_l", "side_hair_left"]),
+      hairR: rigLayer("side_hair_r", ["side_hair_r", "hair_side_r", "side_hair_right"]),
+      bodyMin: rigLayer("body_minimal", ["body_minimal"]),
+      bodyCam: rigLayer("body_camisole", ["body_camisole"]),
+      bodyBik: rigLayer("body_bikini", ["body_bikini"]),
+      sclera: rigLayer("sclera", ["sclera"]),
+      iris: rigLayer("iris", ["iris"]),
+      lashO: rigLayer("lashes_open", ["eyelashes_open", "lashes_open"]),
+      lashC: rigLayer("lashes_closed", ["eyelashes_closed", "lashes_closed"]),
+      brows: rigLayer("eyebrows", ["eyebrows"]),
+      mSmile: rigLayer("mouth_smile", ["mouth_smile"]),
+      mA: rigLayer("mouth_open", ["mouth_open"]),
+      mI: rigLayer("mouth_i", ["mouth_i"]),
+      mU: rigLayer("mouth_u", ["mouth_u"]),
+      mE: rigLayer("mouth_e", ["mouth_e"]),
+      mO: rigLayer("mouth_o", ["mouth_o"]),
+      choker: rigLayer("choker", ["choker"]),
+      head: rigLayer("headdress", ["headdress"])
     };
-    await Promise.all(Object.values(FX).concat(Object.values(LY.f)).map(loadImg));
+    const preload = Object.values(LY.f).concat([bodyFile(A.cfg.outfit), outfitFile(A.cfg.outfit)]).filter(Boolean);
+    await Promise.all(preload.map(loadImg));
     LY.ok = true;
     return true;
   })().then(ok => { if (!ok) layersP = null; return ok; });
   return layersP;
 }
-function outfitFile(o) {
-  if (!(o in ofCache)) ofCache[o] = resolve(["outfit_" + o]);
-  return ofCache[o];
+function viewKey() {
+  return "reverie_avatar_view_v1:" + (A.resolvedProfile || A.cfg.profile || "default") + ":" + (A.mode || "procedural_2d");
+}
+function clampView() {
+  VIEW.z = clamp(Number(VIEW.z) || 1, 0.5, 2.8);
+  const lim = 0.65 * Math.max(1, VIEW.z);
+  VIEW.x = clamp(Number(VIEW.x) || 0, -lim, lim);
+  VIEW.y = clamp(Number(VIEW.y) || 0, -lim, lim);
+}
+function saveView() {
+  clampView();
+  try { localStorage.setItem(viewKey(), JSON.stringify({ x: +VIEW.x.toFixed(4), y: +VIEW.y.toFixed(4), z: +VIEW.z.toFixed(4) })); } catch (e) { /* ignore */ }
+}
+function loadView() {
+  VIEW.x = 0; VIEW.y = 0; VIEW.z = 1;
+  try {
+    const raw = localStorage.getItem(viewKey());
+    if (raw) {
+      const o = JSON.parse(raw);
+      if (o && typeof o === "object") {
+        if (isFinite(o.x)) VIEW.x = +o.x;
+        if (isFinite(o.y)) VIEW.y = +o.y;
+        if (isFinite(o.z)) VIEW.z = +o.z;
+      }
+    }
+  } catch (e) { /* ignore */ }
+  clampView();
+}
+function resetView() {
+  VIEW.x = 0; VIEW.y = 0; VIEW.z = 1;
+  saveView();
 }
 function resizeCanvas() {
-  const h = A.mode === "layered_25d" && LY.ok ? Math.round(CW * LY.h / LY.w) : PH;
-  if (cv.width !== CW) cv.width = CW;
-  if (cv.height !== h) cv.height = h;
-  eb.width = cv.width; eb.height = cv.height;
-  LY.s = cv.width / LY.w;
+  const wrap = $("stageWrap");
+  const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+  const rw = Math.max(240, Math.round((wrap ? wrap.clientWidth : window.innerWidth || CW) * dpr));
+  const rh = Math.max(240, Math.round((wrap ? wrap.clientHeight : window.innerHeight || PH) * dpr));
+  if (cv.width !== rw) cv.width = rw;
+  if (cv.height !== rh) cv.height = rh;
+  if (vrmCv.width !== rw) vrmCv.width = rw;
+  if (vrmCv.height !== rh) vrmCv.height = rh;
+  const ebh = LY.ok && LY.w > 0 ? Math.round(CW * LY.h / LY.w) : PH;
+  if (eb.width !== CW) eb.width = CW;
+  if (eb.height !== ebh) eb.height = ebh;
+  LY.s = Math.min(rw / LY.w, rh / LY.h);
 }
+window.addEventListener("resize", resizeCanvas);
+
+/* ===== on-demand WebGL2 VRM runtime ===== */
+let vrmScriptP = null, vrmRenderer = null, vrmLoadedUrl = "", vrmLoadSeq = 0;
+function ensureVrmRuntime() {
+  if (window.ReverieVrmLite && window.ReverieVrmLite.VrmStageRenderer) return Promise.resolve(window.ReverieVrmLite);
+  if (vrmScriptP) return vrmScriptP;
+  vrmScriptP = new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = "/v1/avatar/vrm_runtime.js";
+    s.async = true;
+    s.onload = () => res(window.ReverieVrmLite || null);
+    s.onerror = () => { vrmScriptP = null; rej(new Error("vrm_runtime.js load failed")); };
+    document.head.appendChild(s);
+  });
+  return vrmScriptP;
+}
+function disposeVrm() {
+  vrmLoadSeq++;
+  if (vrmRenderer) {
+    try { vrmRenderer.dispose(); } catch (e) { /* ignore */ }
+    vrmRenderer = null;
+    vrmLoadedUrl = "";
+  }
+  vrmCv.hidden = true;
+  cv.hidden = false;
+}
+function activeProfileObj() {
+  const pid = A.resolvedProfile || A.cfg.profile;
+  if (!pid) return A.profiles[0] || null;
+  return A.profiles.find(p => p.id === pid || p.profile_id === pid) || A.profiles.find(p => p.id === A.cfg.profile) || null;
+}
+function activeProfileIsVrm() {
+  const p = activeProfileObj();
+  if (!p) return false;
+  if (p.has_vrm_3d && !p.has_layered_25d) return true;
+  const k = String(p.mode || p.kind || p.type || "").toLowerCase();
+  return k === "vrm_3d" || k === "vrm" || !!p.vrm_url || /\.(vrm|glb)$/i.test(String(p.filename || p.file || ""));
+}
+function resolveVrmUrl() {
+  const p = activeProfileObj();
+  const cands = [
+    p && (p.vrm_url || p.model_url || p.asset_url || p.url),
+    A.vrmUrl,
+    p && (p.filename || p.file) ? assetUrl(p.filename || p.file) : "",
+    (() => { const f = A.layers.find(x => /\.(vrm|glb)$/i.test(x)); return f ? assetUrl(f) : ""; })(),
+    "/v1/avatar/vrm_model"
+  ];
+  let base = "/v1/avatar/vrm_model";
+  for (const u of cands) {
+    if (typeof u === "string" && u.startsWith("/")) { base = u; break; }
+  }
+  const tag = A.resolvedProfile || A.cfg.profile;
+  if (tag && !base.includes("?")) return base + "?p=" + encodeURIComponent(tag);
+  return base;
+}
+async function activateVrm() {
+  const seq = ++vrmLoadSeq;
+  const url = resolveVrmUrl();
+  let tmp = null;
+  try {
+    const lite = await ensureVrmRuntime();
+    if (seq !== vrmLoadSeq || !lite || !lite.VrmStageRenderer) return false;
+    resizeCanvas();
+    if (vrmRenderer && vrmLoadedUrl === url) {
+      cv.hidden = true; vrmCv.hidden = false;
+      return true;
+    }
+    if (vrmRenderer) {
+      try { vrmRenderer.dispose(); } catch (e) { /* ignore */ }
+      vrmRenderer = null; vrmLoadedUrl = "";
+    }
+    tmp = new lite.VrmStageRenderer(vrmCv);
+    await tmp.loadFromUrl(url);
+    if (seq !== vrmLoadSeq) { tmp.dispose(); return false; }
+    vrmRenderer = tmp; vrmLoadedUrl = url; tmp = null;
+    cv.hidden = true; vrmCv.hidden = false;
+    return true;
+  } catch (e) {
+    if (tmp) { try { tmp.dispose(); } catch (err) { /* ignore */ } }
+    return false;
+  }
+}
+
 async function applyMode() {
   const want = A.cfg.mode || "auto";
-  const wantLayered = want === "layered_25d" || (want === "auto" && A.layeredAvail);
+  const wantVrm = !A.power && (want === "vrm_3d" || (want === "auto" && (activeProfileIsVrm() || (!A.layeredAvail && A.vrmAvail))));
+  if (wantVrm) {
+    const ok = await activateVrm();
+    if (ok) {
+      A.mode = "vrm_3d";
+      loadView();
+      $("badgeMode").textContent = "vrm_3d" + (want === "auto" ? " (auto)" : "");
+      return;
+    }
+    disposeVrm();
+    if (want === "vrm_3d") toast("vrm_3d unavailable, falling back");
+  } else {
+    disposeVrm();
+  }
+  const wantLayered = want === "layered_25d" || ((want === "auto" || want === "vrm_3d") && A.layeredAvail);
   let m = "procedural_2d";
   if (wantLayered) {
     const ok = await ensureLayers();
@@ -269,10 +472,24 @@ async function applyMode() {
   }
   A.mode = m;
   resizeCanvas();
-  $("badgeMode").textContent = m + (want === "auto" ? " (auto)" : "");
+  loadView();
+  $("badgeMode").textContent = m + (want === "auto" ? " (auto)" : (A.power && want === "vrm_3d" ? " (power)" : ""));
 }
 
-/* ===== config / state sync ===== */
+/* ===== config / state / catalog sync ===== */
+function fillProfiles() {
+  const sel = $("selProfile");
+  const list = A.profiles.length ? A.profiles : [{ id: "default", label: "default" }];
+  sel.textContent = "";
+  list.forEach(p => {
+    const op = document.createElement("option");
+    op.value = p.id;
+    op.textContent = p.label || p.name || p.id;
+    sel.appendChild(op);
+  });
+  if (A.cfg.profile && list.some(p => p.id === A.cfg.profile)) sel.value = A.cfg.profile;
+  else { A.cfg.profile = list[0].id; sel.value = A.cfg.profile; }
+}
 function fillOutfits(extra) {
   const sel = $("selOutfit"), cur = A.cfg.outfit;
   const list = OUTFITS.slice();
@@ -283,64 +500,145 @@ function fillOutfits(extra) {
   sel.value = cur;
 }
 function syncUi() {
+  if (![...$("selProfile").options].some(o => o.value === A.cfg.profile)) fillProfiles();
+  $("selProfile").value = A.cfg.profile;
   if (![...$("selOutfit").options].some(o => o.value === A.cfg.outfit)) fillOutfits();
   $("selOutfit").value = A.cfg.outfit;
-  $("selBg").value = BGS.includes(A.cfg.background) ? A.cfg.background : "dark";
+  const effBg = A.overlay ? "transparent" : (BGS.includes(A.cfg.background) ? A.cfg.background : "dark");
+  $("selBg").value = effBg;
   $("chkHead").checked = !!A.cfg.headdress;
   $("selMode").value = MODES.includes(A.cfg.mode) ? A.cfg.mode : "auto";
   document.body.classList.remove("bg-dark", "bg-transparent", "bg-green", "bg-blue");
-  document.body.classList.add("bg-" + (BGS.includes(A.cfg.background) ? A.cfg.background : "dark"));
+  document.body.classList.add("bg-" + effBg);
 }
 function setPower(v) {
+  const was = A.power;
   A.power = !!v;
   $("badgePower").hidden = !A.power;
+  if (was !== A.power && (A.mode === "vrm_3d" || A.cfg.mode === "vrm_3d" || (A.cfg.mode === "auto" && (A.vrmAvail || activeProfileIsVrm())))) {
+    applyMode();
+  }
 }
 function mergeCfg(c) {
   if (!c || typeof c !== "object") return false;
-  const old = A.cfg.mode;
+  const oldMode = A.cfg.mode, oldProf = A.cfg.profile;
+  const prof = c.active_profile !== undefined ? c.active_profile : (c.profile_id !== undefined ? c.profile_id : c.profile);
+  if (typeof prof === "string" && prof) A.cfg.profile = prof;
   if (typeof c.outfit === "string") A.cfg.outfit = c.outfit;
   const bg = c.obs_chroma_bg !== undefined ? c.obs_chroma_bg : (c.background !== undefined ? c.background : c.bg);
-  if (typeof bg === "string") A.cfg.background = bg;
+  if (typeof bg === "string" && !A.overlay) A.cfg.background = bg;
   const hd = c.headdress !== undefined ? c.headdress : c.show_headdress;
   if (hd !== undefined) A.cfg.headdress = !!hd;
+  if (c.choker !== undefined) A.cfg.choker = !!c.choker;
   const rm = c.render_mode !== undefined ? c.render_mode : c.mode;
   if (typeof rm === "string") A.cfg.mode = rm;
-  return old !== A.cfg.mode;
+  return oldMode !== A.cfg.mode || oldProf !== A.cfg.profile;
+}
+function applyCatalog(cat) {
+  if (!cat || typeof cat !== "object") return;
+  const raw = Array.isArray(cat.profiles) ? cat.profiles : (Array.isArray(cat.items) ? cat.items : (Array.isArray(cat.models) ? cat.models : []));
+  if (raw.length) {
+    A.profiles = raw.map(x => typeof x === "string" ? { id: x, label: x } : Object.assign({ id: String(x.id || x.profile_id || x.name || "") }, x)).filter(x => x.id);
+  }
+  const rp = cat.resolved_profile || cat.active_profile || cat.selected_profile || cat.profile_id || cat.profile;
+  if (typeof rp === "string" && rp && rp !== "auto") {
+    if (A.resolvedProfile && A.resolvedProfile !== rp) clearImgCache();
+    A.resolvedProfile = rp;
+    A.cfg.profile = rp;
+  } else if (typeof cat.active_profile === "string" && cat.active_profile) {
+    A.cfg.profile = cat.active_profile;
+  }
+  if (cat.vrm_available !== undefined) A.vrmAvail = !!cat.vrm_available;
+  if (cat.layered_25d_available !== undefined) A.layeredAvail = !!cat.layered_25d_available;
+  if (typeof cat.vrm_url === "string") A.vrmUrl = cat.vrm_url;
+  if (cat.config) mergeCfg(cat.config);
+  fillProfiles();
+  syncUi();
+}
+async function fetchCatalog() {
+  try {
+    const r = await fetch("/v1/avatar/catalog", { cache: "no-store" });
+    if (r.ok) applyCatalog(await r.json());
+  } catch (e) { /* optional endpoint */ }
 }
 function applyState(st) {
   if (!st || typeof st !== "object") return;
+  const prevResolved = A.resolvedProfile;
   A.layeredAvail = !!st.layered_25d_available;
+  if (st.vrm_available !== undefined) A.vrmAvail = !!st.vrm_available;
+  if (typeof st.vrm_url === "string") A.vrmUrl = st.vrm_url;
   A.layers = (Array.isArray(st.available_layers) ? st.available_layers : [])
     .map(x => typeof x === "string" ? x : (x && (x.filename || x.file || x.name))).filter(Boolean);
   A.rig = st.rig && typeof st.rig === "object" ? st.rig : {};
   const c = Object.assign({}, st.config || {});
   if (c.render_mode === undefined && c.mode === undefined && typeof st.mode === "string") c.render_mode = st.mode;
+  const rp = st.resolved_profile || st.active_profile || st.profile_id || st.profile;
+  if (typeof rp === "string" && rp && rp !== "auto") {
+    A.resolvedProfile = rp;
+    c.active_profile = rp;
+  }
+  if (prevResolved && A.resolvedProfile && prevResolved !== A.resolvedProfile) clearImgCache();
+  else ofCache = {};
   mergeCfg(c);
+  fillProfiles();
   fillOutfits(st.available_outfits);
   if (st.power_saver_active !== undefined) setPower(st.power_saver_active);
   syncUi();
 }
-async function api(path, body) {
+async function fetchState() {
+  try {
+    const r = await fetch("/v1/avatar/state", { cache: "no-store" });
+    if (r.ok) { applyState(await r.json()); return true; }
+    toast("avatar state unavailable (" + r.status + ")");
+  } catch (e) { toast("avatar state unavailable"); }
+  return false;
+}
+async function api(path, body, silent) {
   try {
     const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
-    if (!r.ok) { toast(path + " failed (" + r.status + ")"); return null; }
+    if (!r.ok) { if (!silent) toast(path + " failed (" + r.status + ")"); return null; }
     return await r.json().catch(() => ({}));
-  } catch (e) { toast(path + " unreachable"); return null; }
+  } catch (e) { if (!silent) toast(path + " unreachable"); return null; }
 }
 async function postConfig(part) {
-  const modeChanged = mergeCfg(part);
+  const changed = mergeCfg(part);
   syncUi();
-  if (modeChanged) applyMode();
+  if (changed) applyMode();
   const r = await api("/v1/avatar/config", {
     outfit: A.cfg.outfit, obs_chroma_bg: A.cfg.background, headdress: A.cfg.headdress, render_mode: A.cfg.mode
   });
   if (r && r.config && mergeCfg(r.config)) applyMode();
   if (r && r.config) syncUi();
 }
-$("selOutfit").addEventListener("change", e => postConfig({ outfit: e.target.value }));
+async function postSelect(part) {
+  const prevProf = A.cfg.profile;
+  const changed = mergeCfg(part);
+  if (A.cfg.profile !== prevProf) { A.resolvedProfile = A.cfg.profile; clearImgCache(); }
+  syncUi();
+  const payload = {};
+  if (part.profile !== undefined || part.active_profile !== undefined) payload.active_profile = A.cfg.profile;
+  if (part.mode !== undefined || part.render_mode !== undefined) payload.render_mode = A.cfg.mode;
+  if (part.outfit !== undefined) payload.outfit = A.cfg.outfit;
+  if (part.headdress !== undefined) payload.headdress = A.cfg.headdress;
+  let r = await api("/v1/avatar/select", payload, true);
+  if (!r) {
+    r = await api("/v1/avatar/config", {
+      outfit: A.cfg.outfit, obs_chroma_bg: A.cfg.background, headdress: A.cfg.headdress, render_mode: A.cfg.mode
+    });
+  }
+  if (r) {
+    if (r.catalog) applyCatalog(r.catalog);
+    else if (r.profiles || r.items || r.models) applyCatalog(r);
+    if (r.state) applyState(r.state);
+    else if (r.config || r.available_layers || r.layered_25d_available !== undefined) applyState(r);
+  }
+  if (changed || (r && (r.state || r.config || r.mode))) await applyMode();
+}
+$("selProfile").addEventListener("change", e => postSelect({ profile: e.target.value }));
+$("selOutfit").addEventListener("change", e => postSelect({ outfit: e.target.value }));
 $("selBg").addEventListener("change", e => postConfig({ background: e.target.value }));
 $("chkHead").addEventListener("change", e => postConfig({ headdress: e.target.checked }));
-$("selMode").addEventListener("change", e => postConfig({ mode: e.target.value }));
+$("selMode").addEventListener("change", e => postSelect({ mode: e.target.value }));
 
 /* ===== emotion / gaze ===== */
 function setEmotion(name) {
@@ -479,6 +777,10 @@ function onEvt(type, d) {
     if (subSpeech) { subSpeech = false; subHideAt = performance.now() + 1200; }
     return;
   }
+  if (type === "ambient_murmur") {
+    showMurmurBubble(d);
+    return;
+  }
   if (type === "tts_speech_chunk" || g("audio_meta")) pushChunk(p, g);
   const xy = g("gaze_target_xy");
   if (xy) setGaze(xy);
@@ -487,16 +789,62 @@ function onEvt(type, d) {
   if (emo === undefined && typeof g("emotion") === "string") emo = g("emotion");
   if (emo && typeof emo === "object") emo = emo.name || emo.label;
   if (typeof emo === "string") setEmotion(emo);
+  if (type === "avatar_config_updated") {
+    if (g("power_saver_active") !== undefined) setPower(g("power_saver_active"));
+    if (g("vrm_available") !== undefined) A.vrmAvail = !!g("vrm_available");
+    if (typeof g("vrm_url") === "string") A.vrmUrl = g("vrm_url");
+    const c = Object.assign({}, g("config") || {});
+    ["outfit", "background", "bg", "obs_chroma_bg", "headdress", "show_headdress", "mode", "render_mode", "profile", "profile_id", "active_profile"].forEach(k => {
+      if (g(k) !== undefined && c[k] === undefined) c[k] = g(k);
+    });
+    const prevProf = A.resolvedProfile || A.cfg.profile;
+    mergeCfg(c);
+    (async () => {
+      await fetchCatalog();
+      if ((A.resolvedProfile || A.cfg.profile) !== prevProf) clearImgCache();
+      await fetchState();
+      await applyMode();
+    })();
+    return;
+  }
   if (type === "avatar_state_change" || type === "state_change") {
     if (g("power_saver_active") !== undefined) setPower(g("power_saver_active"));
+    if (g("vrm_available") !== undefined) A.vrmAvail = !!g("vrm_available");
+    if (typeof g("vrm_url") === "string") A.vrmUrl = g("vrm_url");
     const c = Object.assign({}, g("config") || {});
-    ["outfit", "background", "bg", "headdress", "show_headdress", "mode"].forEach(k => { if (g(k) !== undefined && c[k] === undefined) c[k] = g(k); });
+    ["outfit", "background", "bg", "obs_chroma_bg", "headdress", "show_headdress", "mode", "render_mode", "profile", "profile_id", "active_profile"].forEach(k => {
+      if (g(k) !== undefined && c[k] === undefined) c[k] = g(k);
+    });
     const modeChanged = mergeCfg(c);
     syncUi();
     if (modeChanged) applyMode();
   }
 }
-const EVT_NAMES = ["tts_speech_chunk", "tts_stop", "barge_in", "stop_tts", "gaze_target_xy", "emotion", "emotion_hint", "avatar_state_change", "state_change", "ui_prefs_updated"];
+const EVT_NAMES = ["tts_speech_chunk", "tts_stop", "barge_in", "stop_tts", "gaze_target_xy", "emotion", "emotion_hint", "avatar_state_change", "avatar_config_updated", "state_change", "ui_prefs_updated", "ambient_murmur"];
+let murmurTimer = null;
+let lastMurmurId = "";
+function showMurmurBubble(d) {
+  const b = $("murmurBubble");
+  const txt = $("murmurText");
+  if (!b || !txt) return;
+  const msg = String((d && (d.murmur_text || d.text)) || "").trim();
+  if (!msg) return;
+  lastMurmurId = String((d && d.murmur_id) || "");
+  const lbl = d && d.pc_label ? "[" + d.pc_label + "] " : "";
+  txt.textContent = lbl + msg;
+  const btn = $("murmurConfirmBtn");
+  if (btn) btn.hidden = (d && d.kind === "study_progress");
+  b.hidden = false;
+  if (murmurTimer) clearTimeout(murmurTimer);
+  murmurTimer = setTimeout(() => { b.hidden = true; }, 12000);
+}
+if ($("murmurConfirmBtn")) {
+  $("murmurConfirmBtn").addEventListener("click", () => {
+    const mid = lastMurmurId;
+    api("/v1/murmurs/feedback", { murmur_id: mid || undefined, verdict: "confirm" });
+    if ($("murmurBubble")) $("murmurBubble").hidden = true;
+  });
+}
 function connectSSE() {
   if (typeof EventSource === "undefined") return;
   const es = new EventSource("/v1/events/stream");
@@ -599,7 +947,7 @@ function dropPath(c, x, y, s) {
 
 /* ===== layered_25d renderer ===== */
 function drawLayered() {
-  const w = LY.w, h = LY.h, k = LY.k, pv = LY.pv, P = v => v * k;
+  const w = LY.w, h = LY.h, k = LY.k, pv = LY.pv, P = v => v * k, f = LY.f;
   const dl = img => { if (img) ctx.drawImage(img, 0, 0, w, h); };
   const rot = (img, pt, deg) => {
     if (!img) return;
@@ -610,24 +958,33 @@ function drawLayered() {
     ctx.translate(P(V.hdx), P(V.hdy));
     ctx.translate(P(pv.neck[0]), P(pv.neck[1])); ctx.rotate(V.headRot * RAD); ctx.translate(-P(pv.neck[0]), -P(pv.neck[1]));
   };
-  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
-  ctx.setTransform(LY.s, 0, 0, LY.s, 0, 0);
-  const outfit = A.cfg.outfit, bik = outfit === "bikini";
+  const vw = cv.width, vh = cv.height;
+  const fitFull = Math.min((vw * .94) / w, (vh * .92) / h);
+  const fitUpper = Math.min((vw * .88) / (w * .62), (vh * .92) / (h * .62));
+  const baseS = Math.min(fitUpper, fitFull * 1.48);
+  const s = baseS * VIEW.z;
+  const drawW = w * s, drawH = h * s;
+  const baseY = drawH <= vh * .94 ? (vh - drawH) * .54 : (vh * .065 - h * .03 * s);
+  const ox = (vw - drawW) * .5 + VIEW.x * vw;
+  const oy = baseY + VIEW.y * vh;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, vw, vh);
+  ctx.setTransform(s, 0, 0, s, ox, oy);
+  const outfit = A.cfg.outfit;
   ctx.save();
   /* breathing around the foot pivot */
   ctx.translate(P(pv.foot[0]), P(pv.foot[1])); ctx.scale(1 - .0012 * V.br, 1 + .005 * V.br); ctx.translate(-P(pv.foot[0]), -P(pv.foot[1]));
   /* back hair */
-  ctx.save(); head(); rot(im(LY.f.hairB), pv.back, HAIR[2].x); ctx.restore();
+  ctx.save(); head(); rot(im(f.hairB), pv.back, HAIR[2].x); ctx.restore();
   /* body + outfit + choker */
-  dl(im(bik ? LY.f.bodyBik : LY.f.bodyMin));
+  dl(im(bodyFile(outfit)));
   dl(im(outfitFile(outfit)));
-  dl(im(FX.choker));
+  if (A.cfg.choker) dl(im(f.choker || FX.choker));
   /* head group */
   ctx.save(); head();
   dl(LY.face);
   const mid = w * .5, open = openAmt(), cap = emoC.cap;
-  const sc = im(FX.sclera), ir = im(FX.iris);
-  const bs = cv.width / w;
+  const sc = im(f.sclera || FX.sclera), ir = im(f.iris || FX.iris);
+  const bs = eb.width / w;
   ectx.setTransform(1, 0, 0, 1, 0, 0); ectx.clearRect(0, 0, eb.width, eb.height);
   ectx.setTransform(bs, 0, 0, bs, 0, 0);
   if (sc) {
@@ -654,21 +1011,22 @@ function drawLayered() {
       ctx.save(); ctx.translate(0, eyeY); ctx.scale(1, Math.max(.12, o)); ctx.translate(0, -eyeY);
       ctx.drawImage(eb, 0, 0, eb.width, eb.height, 0, 0, w, h); ctx.restore();
     }
-    dl(im(o > .35 ? FX.lashO : FX.lashC));
-    const br = im(FX.brows);
+    dl(im(o > .35 ? (f.lashO || FX.lashO) : (f.lashC || FX.lashC)));
+    const br = im(f.brows || FX.brows);
     if (br) {
       ctx.save(); ctx.translate(0, -P(emoC.brow * 10 + (sd ? asym * 9 : 0) + (cap < .6 ? 6 : 0))); ctx.drawImage(br, 0, 0, w, h); ctx.restore();
     }
     ctx.restore();
   }
   /* mouth: smile when closed, otherwise vowel shape scaled around the mouth anchor */
-  const m = V.mouth, vmap = { a: FX.mA, i: FX.mI, u: FX.mU, e: FX.mE, o: FX.mO };
-  let key = FX.mSmile;
-  if (m > .06) key = vmap[V.vowel] || FX.mA;
-  let mimg = im(key) || im(FX.mSmile);
+  const m = V.mouth, vmap = { a: f.mA || FX.mA, i: f.mI || FX.mI, u: f.mU || FX.mU, e: f.mE || FX.mE, o: f.mO || FX.mO };
+  const mSmile = f.mSmile || FX.mSmile;
+  let key = mSmile;
+  if (m > .06) key = vmap[V.vowel] || (f.mA || FX.mA);
+  let mimg = im(key) || im(mSmile);
   if (mimg) {
     ctx.save();
-    if (key !== FX.mSmile) {
+    if (key !== mSmile) {
       const mx = P(pv.mouth[0]), my = P(pv.mouth[1]);
       ctx.translate(mx, my); ctx.scale(V.sx, V.sy); ctx.translate(-mx, -my);
     }
@@ -688,10 +1046,11 @@ function drawLayered() {
     dropPath(ctx, P(992), P(335), P(24)); ctx.fillStyle = "rgba(140,205,255,.85)"; ctx.fill();
     ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = P(3); ctx.stroke(); ctx.restore();
   }
-  /* side hair + headdress */
-  rot(im(LY.f.hairL), pv.sl, HAIR[0].x);
-  rot(im(LY.f.hairR), pv.sr, HAIR[1].x);
-  if (A.cfg.headdress) dl(im(FX.head));
+  /* bangs + side hair + headdress */
+  dl(im(f.bangs));
+  rot(im(f.hairL), pv.sl, HAIR[0].x);
+  rot(im(f.hairR), pv.sr, HAIR[1].x);
+  if (A.cfg.headdress) dl(im(f.head || FX.head));
   ctx.restore();   /* head group */
   ctx.restore();   /* breathing */
 }
@@ -865,7 +1224,12 @@ function pHeadDraw(o) {
 }
 function drawProc() {
   const o = PAL[A.cfg.outfit] || PAL.maid;
-  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+  const vw = cv.width, vh = cv.height;
+  const s = Math.min((vw * .94) / CW, (vh * .92) / PH) * VIEW.z;
+  const ox = (vw - CW * s) * .5 + VIEW.x * vw;
+  const oy = (vh - PH * s) * .54 + VIEW.y * vh;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, vw, vh);
+  ctx.setTransform(s, 0, 0, s, ox, oy);
   ctx.save();
   ctx.translate(416, PH); ctx.scale(1 - .001 * V.br, 1 + .004 * V.br); ctx.translate(-416, -PH);
   ctx.save(); pHead(); pBackHair(); ctx.restore();
@@ -883,8 +1247,55 @@ function loop(now) {
   const dt = clamp((now - lastT) / 1000, .001, .1);
   lastT = now; lastDraw = now;
   update(dt, now);
-  if (A.mode === "layered_25d" && LY.ok && LY.face) drawLayered(); else drawProc();
+  if (A.mode === "vrm_3d" && vrmRenderer) {
+    if (typeof vrmRenderer.setViewOffset === "function") vrmRenderer.setViewOffset(VIEW.x, VIEW.y, VIEW.z);
+    vrmRenderer.setLipSync(V.vowel, V.mouth);
+    vrmRenderer.setBlink(V.cL, V.cR);
+    vrmRenderer.setGaze(V.eyeX, V.eyeY);
+    vrmRenderer.setEmotion(V.emoName);
+    vrmRenderer.render(dt);
+  } else if (A.mode === "layered_25d" && LY.ok && LY.face) {
+    drawLayered();
+  } else {
+    drawProc();
+  }
 }
+
+/* ===== stage drag pan, wheel zoom & reset ===== */
+const stageWrap = $("stageWrap");
+let dragPid = null, dragStartX = 0, dragStartY = 0, dragBaseX = 0, dragBaseY = 0;
+stageWrap.addEventListener("pointerdown", ev => {
+  if (ev.button !== 0) return;
+  dragPid = ev.pointerId;
+  dragStartX = ev.clientX; dragStartY = ev.clientY;
+  dragBaseX = VIEW.x; dragBaseY = VIEW.y;
+  stageWrap.classList.add("dragging");
+  try { stageWrap.setPointerCapture(dragPid); } catch (e) { /* ignore */ }
+});
+stageWrap.addEventListener("pointermove", ev => {
+  if (dragPid !== ev.pointerId) return;
+  const w = Math.max(1, stageWrap.clientWidth), h = Math.max(1, stageWrap.clientHeight);
+  VIEW.x = dragBaseX + (ev.clientX - dragStartX) / w;
+  VIEW.y = dragBaseY + (ev.clientY - dragStartY) / h;
+  clampView();
+});
+function endDrag(ev) {
+  if (dragPid !== ev.pointerId) return;
+  dragPid = null;
+  stageWrap.classList.remove("dragging");
+  try { stageWrap.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+  saveView();
+}
+stageWrap.addEventListener("pointerup", endDrag);
+stageWrap.addEventListener("pointercancel", endDrag);
+stageWrap.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const factor = ev.deltaY < 0 ? 1.1 : (1 / 1.1);
+  VIEW.z = clamp(VIEW.z * factor, 0.5, 2.8);
+  saveView();
+}, { passive: false });
+stageWrap.addEventListener("dblclick", resetView);
+$("btnResetView").addEventListener("click", resetView);
 
 /* ===== controls ===== */
 const inp = $("chatInput");
@@ -929,16 +1340,22 @@ document.addEventListener("keydown", ev => {
 
 /* ===== boot ===== */
 (async function init() {
-  fillOutfits(); syncUi(); applyLang(A.lang);
+  try {
+    const qp = new URLSearchParams(location.search);
+    if (qp.get("overlay") === "1" || qp.get("overlay") === "true") {
+      A.overlay = true;
+      A.cfg.background = "transparent";
+      document.body.classList.add("clean");
+    }
+  } catch (e) { /* ignore */ }
+  fillProfiles(); fillOutfits(); syncUi(); applyLang(A.lang); resizeCanvas();
   requestAnimationFrame(loop);
   try {
     const pr = await fetch("/v1/ui/prefs", { cache: "no-store" });
     if (pr.ok) { const pd = await pr.json(); if (pd && (pd.lang === "ja" || pd.lang === "en")) applyLang(pd.lang); }
   } catch (e) { /* fallback to navigator.language */ }
-  try {
-    const r = await fetch("/v1/avatar/state", { cache: "no-store" });
-    if (r.ok) applyState(await r.json()); else toast("avatar state unavailable (" + r.status + ")");
-  } catch (e) { toast("avatar state unavailable"); }
+  await fetchCatalog();
+  await fetchState();
   await applyMode();
   pollBrainStatus();
   setInterval(pollBrainStatus, 5000);

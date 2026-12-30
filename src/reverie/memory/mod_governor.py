@@ -298,6 +298,7 @@ class ModGovernor:
         importance_score: float = 0.7,
         compacted_into: str | None = None,
         distribution_tier: str = "private_local",
+        extra_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """reverie_meta.json をアトミックに作成・更新する。"""
         tier = str(distribution_tier or "private_local").strip()
@@ -327,6 +328,11 @@ class ModGovernor:
                 existing.get("recall_hit_count", existing.get("recall_count", 0))
             ),
         }
+        if isinstance(extra_meta, dict):
+            _protected = {"authored_by", "mod_id", "lifecycle_tier", "distribution_tier"}
+            for k, v in extra_meta.items():
+                if isinstance(k, str) and k not in _protected:
+                    payload[k] = v
         _atomic_write_json(resolved / "reverie_meta.json", payload)
         return payload
 
@@ -680,6 +686,7 @@ class ModGovernor:
         pruned: list[dict[str, Any]] = []
         purged_trash: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
+        freeze_active = bool(getattr(telemetry, "storage_freeze_active", False))
 
         if tier == "ABUNDANT":
             return {
@@ -689,7 +696,20 @@ class ModGovernor:
                 "pruned": pruned,
                 "purged_trash": purged_trash,
                 "skipped": skipped,
+                "storage_freeze_active": freeze_active,
             }
+
+        if tier == "STORAGE_FLOOR_FREEZE":
+            # 空き容量がハードフロア未満の間は新規ファイルを 1 バイトも書かない（圧縮統合を禁止）。
+            eff_free = float(getattr(telemetry, "effective_free_gb", 0.0))
+            hard_floor = float(getattr(telemetry, "disk_hard_floor_gb", 0.0))
+            freeze_reason = str(getattr(telemetry, "storage_freeze_reason", "") or "")
+            if freeze_reason != "disk_below_hard_floor" and not (hard_floor > 0.0 and eff_free < hard_floor):
+                compacted = self._compact_daily_journals(skipped)
+            else:
+                skipped.append({"mod_id": None, "reason": "compaction_blocked_disk_hard_floor"})
+            # 期限切れゴミ箱の完全削除は書き込みを伴わず空き容量を回復できるため常に実行する。
+            purged_trash = self._purge_expired_trash(now, skipped)
 
         if tier in ("CONSOLIDATE", "PRESSURE"):
             compacted = self._compact_daily_journals(skipped)
@@ -749,6 +769,7 @@ class ModGovernor:
             "pruned": pruned,
             "purged_trash": purged_trash,
             "skipped": skipped,
+            "storage_freeze_active": freeze_active,
         }
 
     # --- 非破壊クリーンアップ計画 / 承認後実行 ---
@@ -864,7 +885,7 @@ class ModGovernor:
         budget_bytes = float(vault_budget_mb) * 1024 * 1024
         over_count = len(all_mods) > int(max_managed_mods)
         over_bytes = total_bytes > budget_bytes
-        under_pressure = tier in ("CONSOLIDATE", "PRESSURE")
+        under_pressure = tier in ("CONSOLIDATE", "PRESSURE", "STORAGE_FLOOR_FREEZE")
         if over_count or over_bytes or under_pressure:
             remaining_count = len(all_mods) - len(candidates)
             remaining_bytes = total_bytes - sum(c["size_bytes"] for c in candidates)

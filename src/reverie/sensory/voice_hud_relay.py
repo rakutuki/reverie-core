@@ -18,6 +18,7 @@ from collections import deque
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from reverie.avatar.lipsync_synth import synthesize_text_lipsync_50hz
 from reverie.memory.engram_client import sanitize_voice_hint
 
 __all__ = ["VoiceHudRelay"]
@@ -137,7 +138,38 @@ class VoiceHudRelay:
                 self._seen_ids.discard(self._seen_order.popleft())
         return True
 
-    def _publish_hud(self, hud_event: Any, default_type: str = "hud_event") -> bool:
+    def _ensure_50hz_lipsync(self, hud_event: dict[str, Any], fallback_text: str = "") -> dict[str, Any]:
+        """Ensure TTS HUD events carry a valid 50 Hz 5-vowel `audio_meta` envelope."""
+        evt_type = str(hud_event.get("event_type") or "")
+        if evt_type not in ("tts_speech_chunk", "tts_speech"):
+            return hud_event
+        meta = hud_event.get("audio_meta")
+        has_env = isinstance(meta, dict) and isinstance(meta.get("rms_envelope_50hz"), list) and len(meta["rms_envelope_50hz"]) > 0
+        if has_env:
+            return hud_event
+        txt = str(
+            hud_event.get("tts_commit_delta")
+            or hud_event.get("committed_text")
+            or hud_event.get("speech_text")
+            or hud_event.get("text")
+            or fallback_text
+            or ""
+        ).strip()
+        if not txt:
+            return hud_event
+        synth = synthesize_text_lipsync_50hz(txt)
+        merged_meta = dict(meta) if isinstance(meta, dict) else {}
+        merged_meta["sample_rate_hz"] = synth["sample_rate_hz"]
+        merged_meta["rms_envelope_50hz"] = synth["rms_envelope_50hz"]
+        if not merged_meta.get("viseme_peaks"):
+            merged_meta["viseme_peaks"] = synth["viseme_peaks"]
+        if not merged_meta.get("duration_ms"):
+            merged_meta["duration_ms"] = synth["duration_ms"]
+        enriched = dict(hud_event)
+        enriched["audio_meta"] = merged_meta
+        return enriched
+
+    def _publish_hud(self, hud_event: Any, default_type: str = "hud_event", fallback_text: str = "") -> bool:
         if not isinstance(hud_event, dict):
             return False
         event_type = str(hud_event.get("event_type") or default_type)
@@ -150,22 +182,30 @@ class VoiceHudRelay:
         if not self._mark_new(dedup_key):
             self._stats["duplicates"] += 1
             return False
-        if event_type == "tts_speech_chunk":
-            self._track_tts_chunk(hud_event)
+        enriched = self._ensure_50hz_lipsync(hud_event, fallback_text=fallback_text)
+        if event_type in ("tts_speech_chunk", "tts_speech"):
+            self._track_tts_chunk(enriched)
         try:
-            self.publish_event_cb(event_type, hud_event)
+            self.publish_event_cb(event_type, enriched)
             self._stats["published"] += 1
         except Exception:
             self._stats["errors"] += 1
             return False
         return True
 
+    def _suppress_reason(self) -> str:
+        mode = getattr(self.policy, "presence_mode", "")
+        if mode in ("silent_observer_rom", "murmur_observer"):
+            return mode
+        return "strict_silence"
+
     def _suppressed(self, explicit: bool, focus_state: str) -> bool:
-        return (
-            not explicit
-            and getattr(self.policy, "presence_mode", "") == "strict_silence"
-            and focus_state in _SUPPRESS_FOCUS
-        )
+        if explicit:
+            return False
+        mode = getattr(self.policy, "presence_mode", "")
+        if mode in ("silent_observer_rom", "murmur_observer"):
+            return True
+        return mode == "strict_silence" and focus_state in _SUPPRESS_FOCUS
 
     # ------------------------------------------------------------------
     # 音声 API
@@ -191,9 +231,11 @@ class VoiceHudRelay:
         explicit_session: bool = True,
     ) -> dict[str, Any]:
         tts_suppressed = False
+        suppress_reason = ""
         if speak_tts and self._suppressed(explicit_session, focus_state):
             speak_tts = False
             tts_suppressed = True
+            suppress_reason = self._suppress_reason()
         try:
             resp = self.engram.voice_duplex_step(
                 session_id=session_id,
@@ -217,7 +259,7 @@ class VoiceHudRelay:
         result = dict(resp) if isinstance(resp, dict) else {"status": "ok", "response": resp}
         if tts_suppressed:
             result["tts_suppressed"] = True
-            result.setdefault("suppress_reason", "strict_silence")
+            result.setdefault("suppress_reason", suppress_reason or "strict_silence")
         self._publish_hud(result.get("hud_event"))
         return result
 
@@ -232,7 +274,7 @@ class VoiceHudRelay:
         **extra: Any,
     ) -> dict[str, Any]:
         if proactive and self._suppressed(False, focus_state):
-            return {"status": "suppressed", "reason": "strict_silence"}
+            return {"status": "suppressed", "reason": self._suppress_reason()}
         if "voice_hint" in extra:
             extra = dict(extra)
             extra["voice_hint"] = sanitize_voice_hint(extra["voice_hint"])
@@ -243,7 +285,43 @@ class VoiceHudRelay:
         except Exception as exc:
             return {"status": "offline_degraded", "error": f"{type(exc).__name__}: {exc}"}
         result = dict(resp) if isinstance(resp, dict) else {"status": "ok", "response": resp}
-        self._publish_hud(result.get("hud_event"))
+        if emit_hud and not result.get("offline_degraded") and str(result.get("status", "")).lower() not in ("offline_degraded", "error"):
+            hud_evt = result.get("hud_event")
+            if isinstance(hud_evt, dict):
+                normalized = dict(hud_evt)
+                normalized.setdefault("committed_text", text)
+                normalized.setdefault("speech_text", text)
+                if normalized.get("event_type") == "tts_speech":
+                    # Preserve event_id for SSE deduplication while ensuring 50Hz lip-sync consumers receive tts_speech_chunk
+                    normalized["event_type"] = "tts_speech_chunk"
+                    normalized.setdefault("is_final_chunk", True)
+                    normalized.setdefault("chunk_index", 0)
+                self._publish_hud(normalized, default_type="tts_speech_chunk", fallback_text=text)
+            else:
+                raw_env = result.get("rms_envelope_50hz")
+                raw_peaks = result.get("viseme_peaks")
+                if isinstance(raw_env, list) and len(raw_env) > 0:
+                    audio_meta: dict[str, Any] = {
+                        "sample_rate_hz": 50,
+                        "duration_ms": float(result.get("duration_ms") or len(raw_env) * 20),
+                        "rms_envelope_50hz": raw_env,
+                        "viseme_peaks": raw_peaks if isinstance(raw_peaks, list) else [],
+                    }
+                else:
+                    audio_meta = synthesize_text_lipsync_50hz(text)
+                fallback_evt: dict[str, Any] = {
+                    "event_type": "tts_speech_chunk",
+                    "event_id": result.get("hud_event_id") or f"tts_speak_{int(time.monotonic_ns())}",
+                    "chunk_index": 0,
+                    "is_final_chunk": True,
+                    "committed_text": text,
+                    "speech_text": text,
+                    "tts_commit_delta": text,
+                    "emotion_hint": extra.get("emotion_hint") or "warm",
+                    "audio_meta": audio_meta,
+                    "play_audio": bool(play_audio),
+                }
+                self._publish_hud(fallback_evt, default_type="tts_speech_chunk", fallback_text=text)
         return result
 
     def speak_stream(
@@ -269,7 +347,7 @@ class VoiceHudRelay:
         proactive: bool = False,
     ) -> dict[str, Any]:
         if proactive and self._suppressed(False, focus_state):
-            return {"status": "suppressed", "reason": "strict_silence", "tts_spoken": False}
+            return {"status": "suppressed", "reason": self._suppress_reason(), "tts_spoken": False}
         safe_voice_hint = sanitize_voice_hint(voice_hint)
         try:
             resp = self.engram.voice_speak_stream(
@@ -328,10 +406,10 @@ class VoiceHudRelay:
         app_exe: str = "",
         focus_state: str = "MICRO_PAUSE",
         record_barge_in: bool = True,
+        emit_stop_event: bool = True,
+        reason: str = "user_stop",
     ) -> dict[str, Any]:
-        with self._speak_lock:
-            self._active_utterances.clear()
-            self._last_speech_end_mono = time.monotonic()
+        self.mark_speaking_finished()
         try:
             resp = self.engram.voice_tts_stop(muted=muted)
             result = dict(resp) if isinstance(resp, dict) else {"status": "ok", "response": resp}
@@ -351,6 +429,18 @@ class VoiceHudRelay:
             except Exception:
                 recorded = False
         result["barge_in_recorded"] = recorded
+        if emit_stop_event:
+            try:
+                self.publish_event_cb(
+                    "tts_stop",
+                    {
+                        "reason": str(reason or "user_stop"),
+                        "muted": muted,
+                        "barge_in_recorded": recorded,
+                    },
+                )
+            except Exception:
+                pass
         return result
 
     def capture_start(self, **kwargs: Any) -> dict[str, Any]:

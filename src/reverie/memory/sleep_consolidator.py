@@ -84,7 +84,9 @@ class SleepConsolidator:
         managed_mods_dir: Path,
         p2_retry_backoff_sec: float = 0.3,
         max_p2_retries: int = 2,
+        telemetry: Any = None,
     ) -> None:
+        self.telemetry = telemetry
         self.db = db
         self.engram = engram
         self.governor = governor
@@ -120,16 +122,16 @@ class SleepConsolidator:
         compile_res: dict[str, Any],
         default_mod_dir: Path,
     ) -> Path | None:
-        vault_root = self.managed_mods_dir.resolve(strict=False)
+        safe_expected = default_mod_dir.resolve(strict=False)
         for key in ("out_path", "output_path", "mod_dir", "path"):
             raw = compile_res.get(key)
             if not raw or not isinstance(raw, str):
                 continue
             cand = Path(raw).resolve(strict=False)
-            if cand.is_relative_to(vault_root) and cand != vault_root and cand.is_dir():
+            if cand == safe_expected and cand.is_dir():
                 return cand
-        if default_mod_dir.is_dir():
-            return default_mod_dir
+        if safe_expected.is_dir():
+            return safe_expected
         return None
 
     def _write_offline_fallback_mod(
@@ -163,6 +165,24 @@ class SleepConsolidator:
         glossary_curator: Any = None,
     ) -> dict[str, Any]:
         """未結晶化エピソードを集約・スクラブ・.aimod 結晶化し、必要に応じて用語集も結晶化する。"""
+        # ハードフロア凍結中は mkdir を含む一切の書き込みより前に即時中断する。
+        if self.telemetry is not None:
+            snap = self.telemetry.sample()
+            if getattr(snap, "storage_freeze_active", False):
+                return {
+                    "status": "frozen_disk_floor",
+                    "storage_freeze_active": True,
+                    "storage_freeze_reason": str(
+                        getattr(snap, "storage_freeze_reason", "disk_below_hard_floor")
+                    ),
+                    "effective_free_gb": float(getattr(snap, "effective_free_gb", 0.0)),
+                    "disk_hard_floor_gb": float(getattr(snap, "disk_hard_floor_gb", 0.0)),
+                    "consolidated_projects": [],
+                    "episode_count": 0,
+                    "mods_created": [],
+                    "bytes_written": 0,
+                }
+
         episodes = self.db.get_unconsolidated_episodes(project=project_filter)
         staging_dir = self.runtime_dir / "sleep_staging"
         staging_dir.mkdir(parents=True, exist_ok=True)
@@ -180,6 +200,22 @@ class SleepConsolidator:
         total_episodes = 0
 
         for project_name, group in sorted(grouped.items()):
+            if self.telemetry is not None:
+                mid_snap = self.telemetry.sample()
+                if getattr(mid_snap, "storage_freeze_active", False):
+                    return {
+                        "status": "frozen_disk_floor",
+                        "storage_freeze_active": True,
+                        "storage_freeze_reason": str(
+                            getattr(mid_snap, "storage_freeze_reason", "disk_below_hard_floor")
+                        ),
+                        "effective_free_gb": float(getattr(mid_snap, "effective_free_gb", 0.0)),
+                        "disk_hard_floor_gb": float(getattr(mid_snap, "disk_hard_floor_gb", 0.0)),
+                        "consolidated_projects": consolidated_projects,
+                        "episode_count": total_episodes,
+                        "mods_created": mods_created,
+                        "bytes_written": 0,
+                    }
             slug = _slugify(project_name)
             mod_id = f"reverie.topic.{slug}"
             display_name = f"Reverie Topic: {scrub_sensitive_text(project_name)}"
@@ -285,7 +321,12 @@ class SleepConsolidator:
 
         glossary_result: Any = None
         if glossary_curator is not None:
-            glossary_result = glossary_curator.crystallize_scopes_to_aimod()
+            frozen_now = bool(
+                self.telemetry is not None
+                and getattr(self.telemetry.sample(), "storage_freeze_active", False)
+            )
+            if not frozen_now:
+                glossary_result = glossary_curator.crystallize_scopes_to_aimod()
 
         if preempted_projects:
             return {
@@ -302,6 +343,7 @@ class SleepConsolidator:
 
         return {
             "status": "ok",
+            "storage_freeze_active": False,
             "consolidated_projects": consolidated_projects,
             "episode_count": total_episodes,
             "mods_created": mods_created,

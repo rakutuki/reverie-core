@@ -53,10 +53,15 @@ _AUTH_PAYMENT_TITLES = (
     "payment",
     "credit card",
     "billing",
+    "internet banking",
+    "online banking",
     "決済",
     "ログイン",
     "二段階認証",
     "パスワード入力",
+    "オンラインバンキング",
+    "ネットバンキング",
+    "口座振込",
 )
 _SECRET_FILE_TITLES = (
     ".env",
@@ -71,20 +76,20 @@ _SECRET_FILE_TITLES = (
 )
 
 _PEM_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
     re.DOTALL | re.IGNORECASE,
 )
 _PEM_TRUNCATED_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*",
     re.IGNORECASE,
 )
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
 _KEY_VALUE_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9])([A-Za-z0-9_]*?(?:api_key|password|passwd|secret|token))(['\"]?)\s*([=:])\s*(['\"]?)([^\s'\",;\]}]+)\4",
+    r"(?<![A-Za-z0-9])([A-Za-z0-9_]*?(?:api_?key|password|passwd|secret(?:_?key)?|private_?key|access_?key|token))(['\"]?)\s*([=:])\s*(?:(['\"])([^'\"\r\n]{1,256})\4|([^\s'\",;\]}]+))",
     re.IGNORECASE,
 )
 _PREFIXED_TOKEN_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_\-]{20,}|xox[bp]-[A-Za-z0-9\-]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})\b"
+    r"\b(?:sk-[A-Za-z0-9_\-]{12,}|sk_(?:live|test)_[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{16,}|hf_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9_\-]{20,}|AIza[A-Za-z0-9_\-]{20,}|xox[bp]-[A-Za-z0-9\-]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})\b"
 )
 _URL_CRED_RE = re.compile(r"(https?://|postgres(?:ql)?://|mysql://|redis://|amqp://)([^:\s/@]+):([^@\s/]+)@", re.IGNORECASE)
 _PRIVATE_IPV4_RE = re.compile(
@@ -102,7 +107,11 @@ def scrub_sensitive_text(text: str) -> str:
     out = _BEARER_RE.sub("Bearer <REDACTED_SECRET>", out)
     out = _URL_CRED_RE.sub(r"\1<REDACTED_SECRET>@", out)
     out = _KEY_VALUE_SECRET_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}<REDACTED_SECRET>{m.group(4)}",
+        lambda m: (
+            f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}<REDACTED_SECRET>{m.group(4)}"
+            if m.group(4)
+            else f"{m.group(1)}{m.group(2)}{m.group(3)}<REDACTED_SECRET>"
+        ),
         out,
     )
     out = _PREFIXED_TOKEN_RE.sub("<REDACTED_SECRET>", out)

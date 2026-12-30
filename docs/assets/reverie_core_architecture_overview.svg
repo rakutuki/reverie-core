@@ -40,7 +40,7 @@
   <text x="60" y="78" fill="#94A3B8" font-size="13.5">Zero-Overhead Resident Companion AI (:18090)   ·   stdlib + psutil Only   ·   Paired with engram-kernel-ai (:18080)</text>
 
   <rect x="1020" y="35" width="204" height="48" rx="9" fill="#0F172A" stroke="#38BDF8" stroke-width="1.2"/>
-  <text x="1122" y="55" fill="#7DD3FC" font-size="13" font-weight="700" text-anchor="middle">v0.3.2  ·  Apache-2.0</text>
+  <text x="1122" y="55" fill="#7DD3FC" font-size="13" font-weight="700" text-anchor="middle">v0.8.0  ·  Apache-2.0</text>
   <text x="1122" y="74" fill="#CBD5E1" font-size="12" text-anchor="middle">27 MB Core  ·  0 MB Closed GUI</text>
 
   <!-- ======================================================================= -->
@@ -52,15 +52,15 @@
 
   <!-- Card 1A -->
   <rect x="56" y="188" width="312" height="88" rx="10" fill="#0A1814" stroke="#10B981" stroke-width="1.2"/>
-  <text x="74" y="214" fill="#34D399" font-size="14.5" font-weight="700">2.5D Avatar Stage (/avatar)</text>
-  <text x="74" y="238" fill="#E2E8F0" font-size="12.5">• 50 Hz 5-vowel lip-sync &amp; spring physics</text>
-  <text x="74" y="258" fill="#94A3B8" font-size="12.5">• Built-in 2D fallback &amp; 12 fps game-saver</text>
+  <text x="74" y="214" fill="#34D399" font-size="14.5" font-weight="700">Click-Through Mascot &amp; 2.5D/VRM</text>
+  <text x="74" y="238" fill="#E2E8F0" font-size="12.5">• Win32 alpha overlay + Alt+Shift+L lock</text>
+  <text x="74" y="258" fill="#94A3B8" font-size="12.5">• 2.5D first, zero-CDN 3D VRM &amp; 12 fps saver</text>
 
   <!-- Card 1B -->
   <rect x="56" y="290" width="312" height="88" rx="10" fill="#0A1814" stroke="#10B981" stroke-width="1.2"/>
   <text x="74" y="316" fill="#34D399" font-size="14.5" font-weight="700">Native GUI, Hotkeys &amp; C# SDK</text>
   <text x="74" y="340" fill="#E2E8F0" font-size="12.5">• Zero-browser Tk GUI (0 MB closed) &amp; JA/EN</text>
-  <text x="74" y="360" fill="#94A3B8" font-size="12.5">• Alt+Shift+R/Q/X/A &amp; LipSync50HzPlayer</text>
+  <text x="74" y="360" fill="#94A3B8" font-size="12.5">• Alt+Shift+R/Q/X/A/L &amp; LipSync50HzPlayer</text>
 
   <!-- Card 1C -->
   <rect x="56" y="392" width="312" height="88" rx="10" fill="#172318" stroke="#FBBF24" stroke-width="1.4"/>

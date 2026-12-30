@@ -17,6 +17,8 @@ FORBIDDEN_LOCAL_PORT = 8080
 
 VALID_PRESENCE_MODES: tuple[str, ...] = (
     "strict_silence",
+    "silent_observer_rom",
+    "murmur_observer",
     "companion_chat",
     "adaptive_learned",
 )
@@ -274,6 +276,7 @@ class ReverieConfig:
     max_managed_mods: int = 64
     disk_green_gb: float = 30.0
     disk_yellow_gb: float = 15.0
+    enable_c_drive_floor_by_default: bool = False
     trash_retention_days: int = 7
     poll_interval_sec: float = 1.5
     idle_reverie_sec: float = 300.0
@@ -283,6 +286,7 @@ class ReverieConfig:
     callback_min_turn_gap_sec: float = 1.5
     avatar_assets_dir: Path | None = None
     watched_log_paths: list[Path] = field(default_factory=list)
+    allow_os_audio_playback: bool = True
     policy: PolicyConfig = field(default_factory=PolicyConfig)
 
     def __post_init__(self) -> None:
@@ -299,6 +303,10 @@ class ReverieConfig:
             Path(self.avatar_assets_dir) if self.avatar_assets_dir is not None and str(self.avatar_assets_dir).strip() else None
         )
         self.watched_log_paths = [Path(p) for p in self.watched_log_paths]
+        if os.environ.get("REVERIE_DISABLE_OS_AUDIO", "").strip().lower() in ("1", "true", "yes"):
+            self.allow_os_audio_playback = False
+        else:
+            self.allow_os_audio_playback = bool(self.allow_os_audio_playback)
 
     def ensure_dirs(self) -> None:
         """必要なランタイムディレクトリを作成する。"""
