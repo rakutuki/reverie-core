@@ -1072,6 +1072,15 @@ class Win32MascotOverlay:
         self._murmur_expires_at: float = 0.0
         self._murmur_show_confirm: bool = True
 
+        # Phase 10 embodied_state (action-intent state bus)
+        self._embodied_state: str = "idle_relax"
+        self._embodied_gaze_mode: str = "natural_idle"
+        self._embodied_badge_ja: str = ""
+        self._embodied_badge_en: str = ""
+        self._embodied_until: float = 0.0
+        self._embodied_eureka_t0: float = 0.0
+        self._embodied_bounce_y: float = 0.0
+
         # Pending UI-thread actions posted from SSE thread
         self._pending_sync: dict[str, Any] = {}
 
@@ -1902,6 +1911,14 @@ class Win32MascotOverlay:
             self._emotion = "neutral"
             self._emotion_until = 0.0
 
+        # Expire embodied_state
+        if self._embodied_state != "idle_relax" and self._embodied_until > 0.0 and now > self._embodied_until:
+            self._embodied_state = "idle_relax"
+            self._embodied_gaze_mode = "natural_idle"
+            self._embodied_badge_ja = ""
+            self._embodied_badge_en = ""
+            self._embodied_until = 0.0
+
         # Blink
         self._blink_timer -= dt
         if self._blink_phase < 0.0 and self._blink_timer <= 0.0:
@@ -1917,8 +1934,30 @@ class Win32MascotOverlay:
         else:
             self._eye_open = 1.0
 
-        # Gaze
-        if now >= self._gaze_until:
+        # Gaze (driven by embodied_state gaze_mode when active, otherwise natural saccades)
+        extra_head_roll = 0.0
+        self._embodied_bounce_y = 0.0
+        gm = self._embodied_gaze_mode
+        if gm == "scan_horizontal":
+            self._gaze_target_x = math.sin(self._t * 2.8) * 0.65
+            self._gaze_target_y = -0.05
+        elif gm == "think_up_diagonal":
+            self._gaze_target_x = 0.42
+            self._gaze_target_y = -0.42
+            extra_head_roll = 3.2
+        elif gm == "perk_center":
+            self._gaze_target_x = 0.0
+            self._gaze_target_y = -0.06
+            el = max(0.0, now - self._embodied_eureka_t0)
+            if el < 0.45:
+                self._embodied_bounce_y = -4.0 * math.sin((el / 0.45) * math.pi)
+        elif gm == "wander_side":
+            self._gaze_target_x = math.sin(self._t * 0.7) * 0.45
+            self._gaze_target_y = 0.06
+        elif gm == "down_calm":
+            self._gaze_target_x = 0.0
+            self._gaze_target_y = 0.35
+        elif now >= self._gaze_until:
             self._saccade_timer -= dt
             if self._saccade_timer <= 0.0:
                 self._gaze_target_x = (random.random() - 0.5) * 0.45
@@ -1929,7 +1968,7 @@ class Win32MascotOverlay:
         self._gaze_y += (self._gaze_target_y - self._gaze_y) * ga
 
         # Head sway & acceleration for hair inertia
-        target_rot = math.sin(self._t * 0.65) * 1.4 + self._gaze_x * 2.0
+        target_rot = math.sin(self._t * 0.65) * 1.4 + self._gaze_x * 2.0 + extra_head_roll
         prev_rot = self._head_rot
         prev_vel = self._head_vel
         ha = 1.0 - math.exp(-7.0 * dt)
@@ -2244,7 +2283,7 @@ class Win32MascotOverlay:
         root_state = wintypes.DWORD(0)
         gp.GdipSaveGraphics(gfx, ctypes.byref(root_state))
         try:
-            gp.GdipTranslateWorldTransform(gfx, ox, oy, _MATRIX_ORDER_PREPEND)
+            gp.GdipTranslateWorldTransform(gfx, ox, oy + self._embodied_bounce_y, _MATRIX_ORDER_PREPEND)
             gp.GdipScaleWorldTransform(gfx, scale, scale, _MATRIX_ORDER_PREPEND)
 
             # Breathing around foot pivot
@@ -2358,7 +2397,7 @@ class Win32MascotOverlay:
         root_state = wintypes.DWORD(0)
         gp.GdipSaveGraphics(gfx, ctypes.byref(root_state))
         try:
-            gp.GdipTranslateWorldTransform(gfx, ox, oy, _MATRIX_ORDER_PREPEND)
+            gp.GdipTranslateWorldTransform(gfx, ox, oy + self._embodied_bounce_y, _MATRIX_ORDER_PREPEND)
             gp.GdipScaleWorldTransform(gfx, s, s, _MATRIX_ORDER_PREPEND)
 
             # Soft ambient floor shadow
@@ -2568,6 +2607,74 @@ class Win32MascotOverlay:
             with self._lock:
                 self._murmur_ok_rect = None
 
+    def _draw_embodied_badge(self, gp: Any, gfx: ctypes.c_void_p, cw: int, ch: int) -> None:
+        """Render a lightweight translucent rounded status pill near the mascot shoulder when active."""
+        if self._embodied_state in ("idle_relax", "idle_wander"):
+            return
+        label = (self._embodied_badge_ja if self._lang == "ja" else self._embodied_badge_en).strip()
+        if not label:
+            return
+        pill_h = 24.0
+        est_w = max(72.0, min(float(cw) - 24.0, 22.0 + len(label) * (12.5 if self._lang == "ja" else 7.6)))
+        px = max(8.0, (float(cw) - est_w) * 0.5)
+        py = max(8.0, float(ch) * 0.04)
+        # Accent border by state
+        if self._embodied_state == "eureka":
+            border = _argb(235, 255, 211, 122)
+            bg = _argb(208, 44, 34, 16)
+        elif self._embodied_state == "searching":
+            border = _argb(230, 114, 196, 255)
+            bg = _argb(204, 18, 34, 52)
+        elif self._embodied_state == "thinking":
+            border = _argb(230, 188, 152, 255)
+            bg = _argb(204, 32, 22, 52)
+        elif self._embodied_state == "speaking":
+            border = _argb(230, 139, 230, 168)
+            bg = _argb(204, 18, 40, 28)
+        else:
+            border = _argb(215, 164, 180, 210)
+            bg = _argb(198, 22, 26, 38)
+        self._fill_round_rect(gp, gfx, px, py, est_w, pill_h, 12.0, bg, border, 1.4)
+        self._draw_text(
+            gp,
+            gfx,
+            label,
+            px + 6.0,
+            py + 2.0,
+            est_w - 12.0,
+            pill_h - 4.0,
+            10.5,
+            _argb(248, 245, 248, 255),
+            bold=True,
+            center=True,
+        )
+
+    def apply_embodied_state(self, payload: Mapping[str, Any]) -> None:
+        """Apply an embodied_state payload (from SSE or offscreen test) thread-safely."""
+        st = str(payload.get("state") or "idle_relax").strip().lower()
+        gm = str(payload.get("gaze_mode") or "natural_idle").strip().lower()
+        b_ja = str(payload.get("badge_ja") or "").strip()
+        b_en = str(payload.get("badge_en") or "").strip()
+        emo = str(payload.get("emotion_hint") or "").strip().lower()
+        try:
+            ttl = float(payload.get("ttl_sec") or 0.0)
+        except (TypeError, ValueError):
+            ttl = 0.0
+        now = time.monotonic()
+        self._embodied_state = st
+        self._embodied_gaze_mode = gm
+        self._embodied_badge_ja = b_ja
+        self._embodied_badge_en = b_en
+        self._embodied_until = (now + ttl) if (st != "idle_relax" and ttl > 0.0) else 0.0
+        if st == "eureka":
+            self._embodied_eureka_t0 = now
+        if emo:
+            self._emotion = emo
+            self._emotion_until = now + (ttl if ttl > 0.0 else 6.0)
+        with self._lock:
+            self._pending_sync["_redraw"] = True
+        self._post_sync_wakeup()
+
     # ------------------------------------------------------------------
     # Frame Compositor (UpdateLayeredWindow)
     # ------------------------------------------------------------------
@@ -2651,6 +2758,7 @@ class Win32MascotOverlay:
                 else:
                     self._draw_procedural_2d(gp, gfx, w, h)
 
+                self._draw_embodied_badge(gp, gfx, w, h)
                 self._draw_murmur_bubble(gp, gfx, w, h)
             finally:
                 gp.GdipDeleteGraphics(gfx)
@@ -3391,6 +3499,10 @@ class Win32MascotOverlay:
             with self._lock:
                 self._pending_sync["_redraw"] = True
             self._post_sync_wakeup()
+            return
+
+        if ev == "embodied_state":
+            self.apply_embodied_state(payload)
             return
 
         if ev == "ambient_murmur":

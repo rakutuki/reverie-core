@@ -339,6 +339,44 @@ def test_ui_html_constraints_and_distribution_tier() -> None:
             assert "/avatar" in hud_text, "ui_hud.html must link to /avatar"
             assert f"v{reverie.__version__}" in hud_text, f"ui_hud.html must display v{reverie.__version__}"
 
+            # 2b. Phase 9.1 (v0.9.1) VRM WebGL2 runtime & expanded emotion/context guards
+            vrm_code, vrm_hdrs, vrm_bytes = _http_raw_get(daemon.base_url, "/v1/avatar/vrm_runtime.js")
+            assert vrm_code == 200
+            assert "javascript" in vrm_hdrs.get("content-type", "").lower()
+            assert len(vrm_bytes) <= 36 * 1024, f"vrm_webgl_lite.js too large: {len(vrm_bytes)} bytes"
+            vrm_text = vrm_bytes.decode("utf-8")
+            assert not re.search(r"https?://", vrm_text, flags=re.IGNORECASE), (
+                "vrm_webgl_lite.js must not contain http:// or https://"
+            )
+            assert f'VERSION="{reverie.__version__}"' in vrm_text
+            assert "let ax=dz/ln,az=-dx/ln" in vrm_text, "WP1: A-pose arm lowering cross-product fix missing"
+            assert "opts&&opts.loseContext" in vrm_text, "WP2: dispose() must not loseContext by default"
+            assert "isContextLost" in vrm_text and "isContextLost" in av_text, "WP2: lost-context guard missing"
+            assert (
+                "this._evalConstraints();this._updateWorlds();this._evalConstraints();this._updateWorlds();"
+                in vrm_text
+            ), "WP3: 2-pass cascaded constraint convergence missing"
+            for tok in ("overrideBlink", "overrideMouth", "overrideLookAt", "exprMeta"):
+                assert tok in vrm_text, f"WP4: missing VRM 1.0 override token {tok!r}"
+            for emo_key in (
+                "happy",
+                "relaxed",
+                "surprised",
+                "sad",
+                "angry",
+                "shy",
+                "serious",
+                "focused",
+                "jitome",
+                "teasing",
+                "sparkle",
+                "excited",
+                "smug",
+                "teary",
+            ):
+                assert f"{emo_key}:" in vrm_text, f"WP4: missing EMO_MAP key {emo_key!r} in vrm_webgl_lite.js"
+                assert f"{emo_key}:" in av_text, f"WP4: missing EMO key {emo_key!r} in ui_avatar.html"
+
             # 3. ModGovernor distribution_tier default & validation
             mod_dir = cfg.managed_mods_dir / "reverie.test.meta_tier.aimod"
             meta = daemon.governor.write_reverie_meta(

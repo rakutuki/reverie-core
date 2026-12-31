@@ -2,7 +2,7 @@
 
 # reverie-core
 
-![version](https://img.shields.io/badge/version-v0.8.0%20Public%20Beta-blue) ![license](https://img.shields.io/badge/license-Apache--2.0-green) ![deps](https://img.shields.io/badge/deps-stdlib%20%2B%20psutil-lightgrey)
+![version](https://img.shields.io/badge/version-v0.10.0%20Public%20Beta-blue) ![license](https://img.shields.io/badge/license-Apache--2.0-green) ![deps](https://img.shields.io/badge/deps-stdlib%20%2B%20psutil-lightgrey)
 
 **あなただけの本当の秘書、アシスタント、そして相棒を作ろう！** — 開発・調べ物・日常作業の傍らで負荷ゼロで寄り添い、50 Hz 2.5D 口パク会話と裏調査を同時進行しながら記憶をローカルで育てる 27 MB 常駐パートナー AI（`engram-kernel-ai` 連携）。
 
@@ -18,7 +18,7 @@
 
 1. **セットアップ** — `SETUP-REVERIE.bat` を実行します。ワンクリックで何度実行しても安全（冪等）で、`.venv` の作成または再利用、`psutil` と `reverie-core` のインストール、Git 追跡外の `runtime/` と `runtime/avatar.example.json` の準備まで行います。
 2. **プレビュー** — `PREVIEW-REVERIE-DEMO.bat` を実行すると、単体のブラウザプレビュー（`/avatar` と `/ui`）が即座に開きます。内蔵プロシージャル 2D アバターと、1 クリックの **Test 50Hz Lip-Sync Demo** を試せます。`engram-kernel-ai` の `:18080` が未導入でも動作し、`:18080` が起動すると自動で接続します。
-3. **ペアリングと常駐** — `engram-kernel-ai`（`:18080` 上の `v0.6.0` / `v0.8.0`、48 TOPS NPU）を導入し、`START-REVERIE-TRAY.bat` を起動します。ゼロコンソールの Win32 トレイ常駐と、ブラウザ不要で `< 0.2秒` 起動する **ネイティブ常駐パートナー GUI**（開いている間 `~20〜30 MB`、閉じてトレイに戻すと **`0 MB` 解放**、`:18080` NPU 起動進捗のライブ表示、日英リアルタイム同期切替）が利用できます。管理画面はいつでも `OPEN-REVERIE-GUI.bat` から再表示できます。
+3. **ペアリングと常駐** — `engram-kernel-ai`（`:18080` 上の `v0.6.0` / `v0.9.0`、48 TOPS NPU）を導入し、`START-REVERIE-TRAY.bat` を起動します。ゼロコンソールの Win32 トレイ常駐と、ブラウザ不要で `< 0.2秒` 起動する **ネイティブ常駐パートナー GUI**（開いている間 `~20〜30 MB`、閉じてトレイに戻すと **`0 MB` 解放**、`:18080` NPU 起動進捗のライブ表示、日英リアルタイム同期切替）が利用できます。管理画面はいつでも `OPEN-REVERIE-GUI.bat` から再表示できます。
 
 ```powershell
 cd <WORKSPACE_ROOT>\reverie-core
@@ -53,6 +53,9 @@ cd <WORKSPACE_ROOT>\reverie-core
 ## アーキテクチャのハイライト
 
 - **ゼロ・ブロート**: `stdlib + psutil` のみ。LangChain、Vector DB デーモン、Electron、Web フレームワークは使いません。常駐 Private RAM は **`26.65 MB`**、アイドル CPU は **`0.00%`** です。
+- **Horizon 1 アシスタント知能育成 ＆ `embodied_state` 行動意図ステートバス（`v0.10.0`）**: 追加パッケージ依存ゼロ（Python 標準ライブラリ＋`psutil` のみ）のまま、SSRF 完全防御付き URL／公開ポスト 3 段読解・オプトイン軽量 Web 検索・多拡張子ローカルコード＋17k シャード横断の `ResearchEngine`（`POST /v1/research/query`・`DualBrain` 根拠注入・ワンターンノート保存連携）、日英自然言語対応の秘書の約束・タスク＆リマインド帳 `CommitmentLedger`（`GET/POST /v1/commitments`・`ActionRunner` ロールバック・`FocusFSM` 配慮型声かけ・`DailyDigest` 統合・C ドライブ `100.0 GB` 床凍結時 `0 bytes` 保護）、および 8 標準ステート（`listening` / `searching` / `thinking` / `eureka` / `speaking` / `consolidating` / `idle_wander` / `idle_relax`）の `embodied_state` SSE 実配線（2.5D 透過マスコットの視線・ミニ状態ピル・バウンス、Web Avatar Stage、Web HUD、Native GUI 同時連動）を実装しました。
+- **ゼロ CDN WebGL2 VRM 1.0 ランタイム品質向上（`v0.9.1`）**: `<= 36 KB` のゼロ CDN WebGL2 VRM レンダラ（`vrm_webgl_lite.js`）および `/avatar` ステージを刷新し、自然な A ポーズ腕下げ待機、リロード不要の WebGL2 コンテキスト再利用（3D ⇄ 2.5D・衣装切替・省電力復帰＋GPU ロスト時自動 `<canvas>` 復旧）、2 パス多段カスケード `VRMC_node_constraint-1.0` 収束、標準＋カスタム表情（`shy`, `serious`, `jitome`, `sparkle`, `smug`, `teary`・一般 VRM 自動フォールバック付き）、および VRM 1.0 `overrideBlink` / `overrideMouth` / `overrideLookAt` 準拠を実現しました。
+- **3層統合記憶想起・多ターン対話連続性 ＆ 日次ふりかえり（Daily Digest）＆ ワンクリック行動忘却（`v0.9.0`）**: 1.7万件超の自己学習シャード・マルチ PC 行動ログ（確認／訂正済み活動ラベルを最優先反映）・学習済み習慣を、合計 `<= 1,600` 文字の厳格バジェットで `/v1/chat` へ統合注入（`Layer A` 鮮度・直近活動プロジェクト連動・多様性キャップ＆追い質問補完付きシャード想起、`Layer B` 直近マルチ PC・習慣スナップショット、`Layer C` 直近 30 分の多ターン `chat_turns` スライディング履歴）。`< 15 ms`・ゼロ PII の `GET/POST /v1/memory/daily_digest`（C ドライブ `100.0 GB` 床保護付き `.aimod` 任意結晶化および TTS・50Hz 口パク吹き出し連動）、時間軸チャット質問ルート、時間窓／PC 指定の `POST /v1/memory/forget_activity`、Native GUI・Web HUD のワンクリック「今日のふりかえり」／記憶参照バッジ／直近24h行動ログ忘却 UI を備えます。
 - **Engram TTS 音声発話 × 透過マスコット / Stage 50Hz 5母音口パク・吹き出し完全連動 ＆ マスコット座標・スケール・ロック永続化（`v0.8.0`）**: `engram-kernel-ai`（`:18080`）の WinRT TTS 音声読み上げ、`< 1 ms` 決定論的 50 Hz 5母音（`aa/ii/uu/ee/oo/sil`）フォールバック口パク生成器、およびリアルタイム返信吹き出しを透過デスクトップマスコット・`/avatar` ステージ・`/hud` 間で完全同期。永続音声設定（`tts_voice_enabled` / `auto_mute_tts_in_game`）と `POST /v1/voice/stop`（`Alt+Shift+X`）即時閉口に対応します。透過マスコットは負座標サブモニタ対応のマルチモニタ安全クランプ付きで保存座標・足元基準スケール（`50%〜150%`）・不透明度・ロック状態を自動復元し、右クリックメニューおよび Native GUI からサイズ変更・位置リセット・TTS 切替を行えます。
 - **Win32 ピクセル透過マウス貫通デスクトップマスコット ＆ 2.5D 第一級継続／ゼロ CDN WebGL2 3D VRM マルチモデル切替（`v0.7.4`）**: 追加依存ゼロのフレームレス 8-bit 透過マスコット（`OPEN-REVERIE-OVERLAY.bat`、表示中 `< 35 MB`・非表示時 `0 MB`・`ΔGDI == 0, ΔUSER == 0`）が 2.5D レイヤーまたは 2D プロシージャル＋Phase 6 `ambient_murmur` 実況吹き出しをデスクトップ上へ直接描画。**`Alt+Shift+L`**（または GUI／トレイ／チャット）で `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` を適用すると、**キャラクター上のクリック・ドラッグ・ホイールが 100% 背後アプリや 3D ゲームへ貫通**し、マウス接近時は自動で半透明退避（`alpha 255 -> 72`）します。さらに GUI ダイアログから複数の 2.5D フォルダや `.vrm`/`.glb` ファイルをワンクリック登録・切替でき（生 OS パス非露出）、軽量な `layered_25d` を `"auto"` 既定優先に保ちつつ `vrm_3d` 選択時のみゼロ CDN ローカル WebGL2 VRM 0.x/1.0 ランタイム（`/v1/avatar/vrm_runtime.js`）を遅延起動、3D ゲーム稼働時は自動で `layered_25d (12 fps)` へ省電力退避します。
 - **微細ジャンル分類・マイクロシャード `.aimod` 分割ローテーション ＆ 2段ピンポイント想起（`v0.6.0`）**: GPU 負荷ゼロの決定論的分類器（`ai_llm` / `gamedev_3d` / `app_web` / `system_ops` / `writing_docs` / `data_schema` / `general`）でローカル＋SSH の大規模コーパスをマイクロシャード（`reverie.rom.<root_slug>.<genre>.<project_tag>.s<NN>.aimod`、上限 40 ファイル / 96K 文字）へ自動分割し、SQLite FTS5＋CJK バイグラム索引による 10 ms 未満の高速想起（`GET /v1/memory/recall`, `GET /v1/memory/taxonomy`）を `/v1/chat` へスクラブ注入します。
@@ -124,7 +127,10 @@ await foreach (ReverieSseEvent evt in client.SubscribeEventsAsync(replay: 0, ct:
 | Phase 5 | `v0.5.0` | 完了 | エージェント不要 SSH 読み取り専用リモート自己学習（Windows Desktop / Ubuntu）、自宅 LAN マルチ PC 横断メッシュ（`pc-monitor` `:8090`＋ゲーム時 SSH 自動待機＋`reverie-satellite`）、Tab 3/4 GUI＆3D VRM 準備フック |
 | Phase 6 | `v0.6.0` | 完了 | 微細ジャンル分類・マイクロシャード `.aimod` 分割ローテーション・FTS5＋CJK バイグラム 2段ピンポイント想起（`/v1/chat` 注入）＆無音テキスト実況つぶやき学習モード（`murmur_observer`）・行動答え合わせ学習 |
 | Phase 7 | `v0.7.4` | 完了 | Win32 ピクセル透過マウス貫通デスクトップマスコット（`WS_EX_TRANSPARENT`＋`Alt+Shift+L`＋ホバー半透明化＋実況吹き出し）、2.5D/3D VRM マルチモデル切替＆ステージパン／ズーム、高コントラスト暗色コンボボックス、細粒度ブラウザ行動つぶやき、Engram 高速スキップ遮断器 |
-| Phase 8 | `v0.8.0` | **現行版** | Engram TTS 音声発話 × 透過マスコット / Stage 50Hz 5母音口パク・返信吹き出し完全連動、永続音声＆ゲーム自動消音ポリシー、`POST /v1/voice/stop`（`Alt+Shift+X`）即時閉口、マルチモニタ安全復元付きマスコット座標・足元基準スケール・ロック永続化＆右クリック／GUI 操作 |
+| Phase 8 | `v0.8.0` | 完了 | Engram TTS 音声発話 × 透過マスコット / Stage 50Hz 5母音口パク・返信吹き出し完全連動、永続音声＆ゲーム自動消音ポリシー、`POST /v1/voice/stop`（`Alt+Shift+X`）即時閉口、マルチモニタ安全復元付きマスコット座標・足元基準スケール・ロック永続化＆右クリック／GUI 操作 |
+| Phase 9 | `v0.9.0` | 完了 | 3層統合記憶注入（`<= 1,600` 文字）・鮮度／活動連動／多様性キャップ想起・楕円的追い質問補完・30分多ターン対話連続性、`< 15 ms` ゼロ PII マルチ PC `DailyDigestEngine`（`GET/POST /v1/memory/daily_digest`・C ドライブ `100.0 GB` 床保護付き `.aimod` 結晶化）、`POST /v1/memory/forget_activity`、Native GUI／Web HUD ふりかえり＆記憶参照バッジ＆24h忘却 UI |
+| Phase 9.1 | `v0.9.1` | 完了 | ゼロ CDN WebGL2 VRM 1.0 ランタイム4課題一括修正（`<= 36 KB`）：自然な A ポーズ腕下げ待機、リロードなしの WebGL2 コンテキスト再利用＆ロスト復旧（3D/2.5D・衣装・省電力復帰）、2パス多段カスケード `VRMC_node_constraint-1.0` 収束、標準＋カスタム表情拡張（一般 VRM フォールバック付き）、VRM 1.0 `overrideBlink` / `overrideMouth` / `overrideLookAt` 準拠 |
+| Phase 10 | `v0.10.0` | **現行版** | Horizon 1 アシスタント知能育成：SSRF 防御付き `ResearchEngine`（URL／公開ポスト 3 段読解・オプトイン Web・多拡張子ローカルコード＋17k シャード・`DualBrain` 根拠注入）、日英自然言語 `CommitmentLedger`（約束・リマインド・`FocusFSM` 配慮声かけ・`ActionRunner` ロールバック・`DailyDigest` 統合）、`embodied_state` 行動意図ステートバス実配線（2.5D オーバーレイ・Web Avatar・Web HUD・Native GUI 連動） |
 
 ---
 

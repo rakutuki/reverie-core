@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_COMMIT_MESSAGE = "feat: initial public release of reverie-core v0.8.0"
+DEFAULT_COMMIT_MESSAGE = "feat: initial public release of reverie-core v0.10.0"
 RELEASE_GIT_USER_NAME = "reverie-core-release"
 RELEASE_GIT_USER_EMAIL = "release@reverie-core.local"
 SYNTHETIC_IP_MARKER = "# synthetic-test-ip"

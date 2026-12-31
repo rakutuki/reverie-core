@@ -232,7 +232,7 @@ def check_1_brain_pairing_states_and_disconnect_log_hygiene() -> None:
         ready_s = time.perf_counter() - t_start
         poll_s = time.perf_counter() - t0
         assert code == 200 and st1["status"] == "ok"
-        assert st1["version"] == reverie.__version__ == "0.8.0"
+        assert st1["version"] == reverie.__version__ == "0.10.0"
         assert st1["brain_link_state"] == "standalone_demo", f"Expected standalone_demo, got {st1}"
         assert st1["brain_link"]["brain_link_state"] == "standalone_demo"
         assert poll_s < 0.25 and ready_s < 0.5, f"Slow readiness: ready={ready_s:.3f}s poll={poll_s:.3f}s"
@@ -563,12 +563,24 @@ def check_6_dark_combobox_contrast_and_headdress_sync() -> None:
             ):
                 assert str(cb.cget("style")) == "Dark.TCombobox"
 
-            # Headdress + Phase 8 TTS / overlay scale / reset widgets bilingual labels + <50ms switch
+            # Headdress + Phase 8 TTS / overlay scale / reset + Phase 9 Daily Digest / Forget 24h widgets
             assert gui.chk_avatar_headdress.cget("text") == "カチューシャ"
             assert gui.chk_tts_voice_enabled.cget("text") == "音声読み上げ (TTS)"
             assert gui.chk_auto_mute_tts_in_game.cget("text") == "ゲーム中は自動消音"
             assert gui.lbl_overlay_scale.cget("text") == "サイズ:"
             assert gui.btn_overlay_reset_pos.cget("text") == "位置リセット"
+            assert gui.btn_daily_digest.cget("text") == "今日のふりかえり"
+            assert gui.btn_forget_activity_24h.cget("text") == "直近24hの行動ログを忘却"
+            assert gui.lbl_sec_commitments.cget("text") == "秘書の約束・タスク"
+            assert gui.btn_cmt_complete.cget("text") == "完了 [✓]"
+            assert gui.chk_web_research.cget("text") == "Web調査許可"
+            assert gui.lbl_embodied_badge.cget("text") == "待機中"
+            assert "記憶参照" in gui._format_memory_context_badge(
+                {"recalled_hit_count": 2, "recalled_shards": ["s1", "s2"], "used_activity_digest": True}
+            )
+            assert "調査根拠" in gui._format_research_context_badge(
+                {"used": True, "sources": [{"id": "S1", "kind": "url"}, {"id": "S2", "kind": "web"}]}
+            )
 
             en_ms = gui.set_language("en", persist=False, broadcast_server=False)
             assert en_ms < 50.0, f"JA->EN switch took {en_ms:.2f} ms (>= 50 ms)"
@@ -577,10 +589,24 @@ def check_6_dark_combobox_contrast_and_headdress_sync() -> None:
             assert gui.chk_auto_mute_tts_in_game.cget("text") == "Auto-Mute TTS in Games"
             assert gui.lbl_overlay_scale.cget("text") == "Scale:"
             assert gui.btn_overlay_reset_pos.cget("text") == "Reset Position"
+            assert gui.btn_daily_digest.cget("text") == "Daily Digest"
+            assert gui.btn_forget_activity_24h.cget("text") == "Forget 24h Activity"
+            assert gui.lbl_sec_commitments.cget("text") == "Tasks & Reminders"
+            assert gui.btn_cmt_complete.cget("text") == "Done [✓]"
+            assert gui.chk_web_research.cget("text") == "Allow Web Research"
+            assert gui.lbl_embodied_badge.cget("text") == "Idle"
+            assert "Memory: 2 shards + activity log" in gui._format_memory_context_badge(
+                {"recalled_hit_count": 2, "recalled_shards": ["s1", "s2"], "used_activity_digest": True}
+            )
+            assert "Sources:" in gui._format_research_context_badge(
+                {"used": True, "sources": [{"id": "S1", "kind": "url"}, {"id": "S2", "kind": "web"}]}
+            )
 
             ja_ms = gui.set_language("ja", persist=False, broadcast_server=False)
             assert ja_ms < 50.0, f"EN->JA switch took {ja_ms:.2f} ms (>= 50 ms)"
             assert gui.chk_avatar_headdress.cget("text") == "カチューシャ"
+            assert gui.btn_daily_digest.cget("text") == "今日のふりかえり"
+            assert gui.btn_forget_activity_24h.cget("text") == "直近24hの行動ログを忘却"
 
             gui._apply_ui_prefs_sync({"tts_voice_enabled": False, "auto_mute_tts_in_game": False})
             assert gui.var_tts_voice_enabled.get() is False

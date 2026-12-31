@@ -47,6 +47,8 @@ _VALID_POLICY_KEYS = frozenset(
         "privacy_categories",
         "precheck_mode",
         "default_shield",
+        "web_research_enabled",
+        "searxng_url",
     }
 )
 
@@ -74,6 +76,8 @@ class PolicyConfig:
         privacy_categories: dict[str, bool] | None = None,
         precheck_mode: str = "cached_fast",
         default_shield: bool = True,
+        web_research_enabled: bool = True,
+        searxng_url: str | None = None,
         path: Path | None = None,
     ) -> None:
         self._lock = threading.RLock()
@@ -84,6 +88,8 @@ class PolicyConfig:
         self._privacy_categories = dict(DEFAULT_PRIVACY_CATEGORIES)
         self._precheck_mode = "cached_fast"
         self._default_shield = True
+        self._web_research_enabled = True
+        self._searxng_url = str(os.environ.get("REVERIE_SEARXNG_URL", "") or "").strip()
 
         init_patch: dict[str, Any] = {
             "presence_mode": presence_mode,
@@ -91,7 +97,10 @@ class PolicyConfig:
             "ambient_screen_interval_sec": ambient_screen_interval_sec,
             "precheck_mode": precheck_mode,
             "default_shield": default_shield,
+            "web_research_enabled": web_research_enabled,
         }
+        if searxng_url is not None:
+            init_patch["searxng_url"] = searxng_url
         if privacy_categories is not None:
             init_patch["privacy_categories"] = privacy_categories
         self.update(init_patch, persist=False)
@@ -126,6 +135,16 @@ class PolicyConfig:
         with self._lock:
             return self._default_shield
 
+    @property
+    def web_research_enabled(self) -> bool:
+        with self._lock:
+            return self._web_research_enabled
+
+    @property
+    def searxng_url(self) -> str:
+        with self._lock:
+            return self._searxng_url
+
     def snapshot(self) -> dict[str, Any]:
         """現在のポリシー状態のスナップショット辞書を返す。"""
         with self._lock:
@@ -136,6 +155,8 @@ class PolicyConfig:
                 "privacy_categories": dict(self._privacy_categories),
                 "precheck_mode": self._precheck_mode,
                 "default_shield": self._default_shield,
+                "web_research_enabled": self._web_research_enabled,
+                "searxng_url": self._searxng_url,
             }
 
     def update(self, patch: dict[str, Any], persist: bool = True) -> dict[str, Any]:
@@ -154,6 +175,8 @@ class PolicyConfig:
             new_categories = dict(self._privacy_categories)
             new_precheck = self._precheck_mode
             new_default_shield = self._default_shield
+            new_web_research = self._web_research_enabled
+            new_searxng_url = self._searxng_url
 
             if "presence_mode" in patch:
                 val = patch["presence_mode"]
@@ -216,12 +239,38 @@ class PolicyConfig:
                     )
                 new_default_shield = val
 
+            if "web_research_enabled" in patch:
+                val = patch["web_research_enabled"]
+                if not isinstance(val, bool):
+                    raise ValueError(
+                        f"web_research_enabled must be bool, got {type(val).__name__}"
+                    )
+                new_web_research = val
+
+            if "searxng_url" in patch:
+                val = patch["searxng_url"]
+                if val is None:
+                    new_searxng_url = ""
+                elif not isinstance(val, str):
+                    raise ValueError(
+                        f"searxng_url must be str, got {type(val).__name__}"
+                    )
+                else:
+                    cleaned = val.strip()
+                    if cleaned and not (
+                        cleaned.startswith("http://") or cleaned.startswith("https://")
+                    ):
+                        raise ValueError("searxng_url must start with http:// or https://")
+                    new_searxng_url = cleaned
+
             self._presence_mode = new_presence
             self._observation_mode = new_observation
             self._ambient_screen_interval_sec = new_interval
             self._privacy_categories = new_categories
             self._precheck_mode = new_precheck
             self._default_shield = new_default_shield
+            self._web_research_enabled = new_web_research
+            self._searxng_url = new_searxng_url
 
             snap = self.snapshot()
             if persist and self.path is not None:

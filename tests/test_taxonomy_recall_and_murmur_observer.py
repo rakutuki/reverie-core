@@ -960,6 +960,355 @@ def check_7_fine_grained_browser_activity_and_dedup() -> None:
     print("[PASS] Check 7: Fine-grained browser activity murmurs (JA/EN), zero duplication & privacy gate")
 
 
+def check_8_phase9_recall_rerank_daily_digest_and_forget() -> None:
+    """Phase 9 (v0.9.0) regression: WP1 recency/activity/diversity/follow-up recall, WP2/WP3 DailyDigest,
+    3-layer <=1600-char chat injection, multi-turn history, C: 100GB freeze 0B & forget_activity."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="reverie_s16_phase9_"))
+    daemon: ReverieDaemon | None = None
+    mock_engram_srv: http.server.ThreadingHTTPServer | None = None
+    captured_requests: list[dict[str, Any]] = []
+
+    class _CaptureEngramHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            p = self.path.split("?", 1)[0]
+            if p == "/health":
+                body = json.dumps({"status": "ok", "ready": True, "device": "Intel(R) AI Boost"}).encode("utf-8")
+            elif p == "/v1/mods/shelf":
+                body = json.dumps({"status": "ok", "mods": [], "pinned_mods": []}).encode("utf-8")
+            else:
+                body = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            p = self.path.split("?", 1)[0]
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            try:
+                req_json = json.loads(raw.decode("utf-8"))
+            except Exception:
+                req_json = {}
+            captured_requests.append({"path": p, "body": req_json})
+            if p == "/v1/chat/completions":
+                out = {
+                    "id": "chatcmpl-p9",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "承知したよ、直近の履歴とシャードを踏まえて確認したよ。"}}
+                    ],
+                    "ek_meta": {"auto_recalled_mods": []},
+                }
+            else:
+                out = {"status": "ok"}
+            body = json.dumps(out, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    try:
+        live_user = (getpass.getuser() or "").strip()
+        cfg = ReverieConfig.from_runtime_dir(
+            tmp_dir / "runtime",
+            host="127.0.0.1",
+            port=0,
+            engram_url=f"http://127.0.0.1:{_pick_closed_loopback_port()}",
+            workspace_roots=[tmp_dir],
+        )
+        daemon = ReverieDaemon(cfg, enable_background_loop=False, enable_sse_relay=False)
+        daemon.telemetry.disk_free_gb_override = 180.0
+        daemon.start()
+
+        now = time.time()
+        old_ts = now - 60.0 * 86400.0
+        fresh_ts = now - 1200.0
+
+        # Seed corpus for WP1: recency, recent-project boost, diversity cap, follow-up expansion
+        # 4 files in the SAME shard (shard_mono) + 2 files in distinct shards (shard_alt1, shard_alt2)
+        for idx in range(1, 5):
+            daemon.db.upsert_corpus_file(
+                path_key=f"local:alpha_mono/item_{idx}.md",
+                root_slug="local_ws",
+                rel_path=f"alpha_mono/item_{idx}.md",
+                size_bytes=512,
+                mtime_ns=int(fresh_ts * 1e9),
+                content_sha256=f"sha_mono_{idx}",
+                mod_id="reverie.rom.local_ws.ai_llm.alpha_mono.s01",
+                excerpt_summary=f"QuantumScheduler pipeline tuning note {idx} for NPU latency budget.",
+                ingested_at=fresh_ts,
+                genre="ai_llm",
+                project_tag="alpha_mono",
+                shard_index=1,
+            )
+        daemon.db.upsert_corpus_file(
+            path_key="local:beta_alt/scheduler_old.md",
+            root_slug="local_ws",
+            rel_path="beta_alt/scheduler_old.md",
+            size_bytes=512,
+            mtime_ns=int(old_ts * 1e9),
+            content_sha256="sha_beta_old",
+            mod_id="reverie.rom.local_ws.ai_llm.beta_alt.s01",
+            excerpt_summary="QuantumScheduler pipeline tuning note legacy baseline.",
+            ingested_at=old_ts,
+            genre="ai_llm",
+            project_tag="beta_alt",
+            shard_index=1,
+        )
+        daemon.db.upsert_corpus_file(
+            path_key="local:gamma_fresh/scheduler_fresh.md",
+            root_slug="local_ws",
+            rel_path="gamma_fresh/scheduler_fresh.md",
+            size_bytes=512,
+            mtime_ns=int(fresh_ts * 1e9),
+            content_sha256="sha_gamma_fresh",
+            mod_id="reverie.rom.local_ws.ai_llm.gamma_fresh.s01",
+            excerpt_summary="QuantumScheduler pipeline tuning note fresh active work.",
+            ingested_at=fresh_ts,
+            genre="ai_llm",
+            project_tag="gamma_fresh",
+            shard_index=1,
+        )
+
+        # 1a) Recency + recent_project_tags boost + diversity cap (max 2 per shard when limit=4)
+        rec = daemon.corpus_recall.recall(
+            "QuantumScheduler pipeline tuning",
+            recent_project_tags=["gamma_fresh"],
+            limit=4,
+            lang="ja",
+            now_ts=now,
+        )
+        assert rec["latency_ms"] < 15.0, f"Recall too slow: {rec['latency_ms']} ms"
+        hits = rec["hits"]
+        assert len(hits) == 4
+        assert hits[0]["project_tag"] == "gamma_fresh", f"Expected fresh recent project first, got {hits[0]}"
+        mono_cnt = sum(1 for h in hits if h["mod_id"] == "reverie.rom.local_ws.ai_llm.alpha_mono.s01")
+        assert mono_cnt <= 2, f"Diversity cap violated: {mono_cnt} hits from single shard"
+
+        # 1b) Elliptical follow-up expansion from recent chat_turns
+        prev_turns = [
+            {
+                "role": "user",
+                "content": "QuantumScheduler の設定ファイルを確認して",
+                "created_at": now - 120.0,
+                "referenced_mods": ["reverie.rom.local_ws.ai_llm.gamma_fresh.s01"],
+            },
+            {
+                "role": "assistant",
+                "content": "gamma_fresh のシャードを確認したよ。",
+                "created_at": now - 110.0,
+                "referenced_mods": ["reverie.rom.local_ws.ai_llm.gamma_fresh.s01"],
+            },
+        ]
+        rec_fu = daemon.corpus_recall.recall(
+            "それをもっと詳しく教えて",
+            recent_chat_turns=prev_turns,
+            limit=3,
+            lang="ja",
+            now_ts=now,
+        )
+        assert rec_fu["expanded_query_used"] is True
+        assert rec_fu["hit_count"] >= 1
+        assert any("scheduler" in h["rel_path"].lower() for h in rec_fu["hits"])
+
+        # 2) Seed Multi-PC episodes + activity_murmur_log (including confirmed/corrected & raw OS path trap) + prefs
+        daemon.db.record_or_extend_episode(
+            app_exe="code.exe",
+            window_title=f"reverie-core - C:\\Users\\{live_user or 'devuser'}\\secret_proj\\main.py",
+            active_project="gamma_fresh",
+            focus_state="DEEP_FLOW",
+            delta_sec=1800.0,
+            summary="Implementing Phase 9 daily digest engine",
+        )
+        daemon.db.insert_activity_murmur(
+            murmur_id="m_desk_1",
+            kind="activity_observation",
+            pc_target="desktop",
+            inferred_genre="gamedev_3d",
+            inferred_activity="ゲーム起動中",
+            murmur_text="デスクトップPCでゲーム起動中だね！",
+            created_at=now - 600.0,
+        )
+        daemon.db.update_activity_murmur_feedback(
+            murmur_id="m_desk_1",
+            feedback_verdict="correct",
+            corrected_activity="Elden Ring 探索プレイ",
+            corrected_genre="gamedev_3d",
+            feedback_at=now - 550.0,
+        )
+        daemon.db.insert_activity_murmur(
+            murmur_id="m_nb_1",
+            kind="activity_observation",
+            pc_target="notebook",
+            inferred_genre="ai_llm",
+            inferred_activity="Gemini と設計相談",
+            murmur_text="Gemini と設計相談中だね！",
+            created_at=now - 300.0,
+        )
+        daemon.db.upsert_preference(
+            pref_key="workflow.focus_rhythm",
+            category="workflow",
+            display_label="集中リズム",
+            pref_value="夜はAI設計とコード編集に集中する傾向",
+            confidence=0.92,
+            evidence_count=6,
+            pinned=True,
+        )
+
+        # 2a) GET /v1/memory/daily_digest (< 15 ms, zero PII / raw OS paths, corrected label prioritized)
+        code_dg, dg = _http_json(daemon.base_url, "/v1/memory/daily_digest?hours=24&lang=ja")
+        assert code_dg == 200 and dg["status"] == "ok"
+        assert dg["latency_ms"] < 15.0, f"Daily digest too slow: {dg['latency_ms']} ms"
+        assert len(dg["prompt_digest_block"]) < 700
+        desk_acts = dg["multi_pc_activities"]["nodes"]["desktop"]["activities"]
+        assert desk_acts and desk_acts[0]["activity"] == "Elden Ring 探索プレイ"
+        assert desk_acts[0]["confirmed"] is True
+        assert dg["self_study_growth"]["total_indexed_files"] >= 6
+        assert dg["self_study_growth"]["new_or_updated_files"] >= 5
+        dg_dump = json.dumps(dg, ensure_ascii=False)
+        assert "C:\\Users\\" not in dg_dump and "/home/" not in dg_dump
+        if len(live_user) >= 3:
+            assert live_user.lower() not in dg_dump.lower()
+
+        # 2b) POST /v1/memory/daily_digest (offline fallback + silent 50Hz lip-sync + partner_reply SSE)
+        sse = _SseCollector(f"{daemon.base_url}/v1/events/stream?replay=0")
+        sse.start()
+        try:
+            code_dp, dp = _http_json(
+                daemon.base_url,
+                "/v1/memory/daily_digest",
+                method="POST",
+                payload={"hours": 24, "narrate": True, "crystallize": False, "play_audio": False, "lang": "ja"},
+            )
+            assert code_dp == 200 and dp["route"] == "daily_digest"
+            assert "Elden Ring 探索プレイ" in dp["reply"]
+            assert dp["tts"]["mode"] == "silent_lipsync"
+            ev = sse.wait_for("partner_reply", timeout=3.0)
+            assert "Elden Ring 探索プレイ" in str(ev.get("speech_text") or "")
+        finally:
+            sse.close()
+
+        # 2c) Conversational temporal recap question via POST /v1/chat
+        code_q, res_q = _http_json(
+            daemon.base_url,
+            "/v1/chat",
+            method="POST",
+            payload={"text": "今日何してたっけ？", "play_audio": False},
+        )
+        assert code_q == 200 and res_q["route"] == "daily_digest"
+        assert "Elden Ring 探索プレイ" in res_q["reply"]
+        assert res_q["memory_context"]["used_activity_digest"] is True
+
+        # 2d) C: < 100.0 GB hard floor freeze -> 0 bytes written; normal -> daily .aimod crystallized
+        code_fl, _ = _http_json(
+            daemon.base_url,
+            "/v1/self_study/config",
+            method="POST",
+            payload={"disk_min_free_gb": 100.0, "enforce_c_drive_floor": True},
+        )
+        assert code_fl == 200
+        daemon.telemetry.disk_free_gb_override = 99.1
+        code_cf, res_cf = _http_json(
+            daemon.base_url,
+            "/v1/memory/daily_digest",
+            method="POST",
+            payload={"hours": 24, "narrate": False, "crystallize": True},
+        )
+        assert code_cf == 200
+        assert res_cf["crystallize_result"]["status"] == "frozen_disk_floor"
+        assert res_cf["crystallize_result"]["bytes_written"] == 0
+        assert not list(cfg.managed_mods_dir.glob("reverie.journal.daily_*.aimod"))
+
+        daemon.telemetry.disk_free_gb_override = 180.0
+        code_co, res_co = _http_json(
+            daemon.base_url,
+            "/v1/memory/daily_digest",
+            method="POST",
+            payload={"hours": 24, "narrate": False, "crystallize": True},
+        )
+        assert code_co == 200 and res_co["crystallize_result"]["status"] == "ok"
+        assert res_co["crystallize_result"]["bytes_written"] > 0
+        daily_mod_id = res_co["crystallize_result"]["mod_id"]
+        daily_meta = json.loads((cfg.managed_mods_dir / f"{daily_mod_id}.aimod" / "reverie_meta.json").read_text(encoding="utf-8"))
+        assert daily_meta["authored_by"] == "reverie-core"
+        assert daily_meta["distribution_tier"] == "private_local"
+
+        # 3) Multi-turn 3-layer chat injection with mock online :18080 (<= 1,600 chars budget)
+        mock_engram_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CaptureEngramHandler)
+        mock_engram_srv.daemon_threads = True
+        threading.Thread(target=mock_engram_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        daemon.engram.base_url = f"http://127.0.0.1:{mock_engram_srv.server_address[1]}"
+        daemon.engram._circuit_open_until = 0.0
+
+        code_c1, res_c1 = _http_json(
+            daemon.base_url,
+            "/v1/chat",
+            method="POST",
+            payload={"text": "QuantumScheduler の設定について教えて", "play_audio": False},
+        )
+        assert code_c1 == 200 and res_c1["engram_online"] is True
+        assert res_c1["memory_context"]["recalled_hit_count"] >= 1
+        assert res_c1["memory_context"]["used_activity_digest"] is True
+        assert res_c1["memory_context"]["injected_chars"] <= 1600
+
+        captured_requests.clear()
+        code_c2, res_c2 = _http_json(
+            daemon.base_url,
+            "/v1/chat",
+            method="POST",
+            payload={"text": "それをもっと詳しく教えて", "play_audio": False},
+        )
+        assert code_c2 == 200 and res_c2["engram_online"] is True
+        mc2 = res_c2["memory_context"]
+        assert mc2["history_turns_used"] >= 2, f"Expected multi-turn history injected, got {mc2}"
+        assert mc2["expanded_query_used"] is True
+        assert mc2["injected_chars"] <= 1600
+        chat_reqs = [r for r in captured_requests if r["path"] == "/v1/chat/completions"]
+        assert chat_reqs, "Expected /v1/chat/completions call"
+        sent_msgs = chat_reqs[-1]["body"]["messages"]
+        assert len(sent_msgs) >= 4, f"Expected system + history turns + user, got {len(sent_msgs)}"
+        assert "[直近マルチPC活動・習慣]" in sent_msgs[0]["content"]
+        assert "[想起されたローカル/SSH学習知識]" in sent_msgs[0]["content"]
+
+        # 4) POST /v1/memory/forget_activity: PC-scoped delete then 24h window delete
+        code_fd, res_fd = _http_json(
+            daemon.base_url,
+            "/v1/memory/forget_activity",
+            method="POST",
+            payload={"hours": 24, "pc_target": "desktop", "include_chat_turns": False},
+        )
+        assert code_fd == 200 and res_fd["deleted_murmurs"] == 1 and res_fd["deleted_episodes"] == 0
+        _, dg_after_desk = _http_json(daemon.base_url, "/v1/memory/daily_digest?hours=24")
+        assert "desktop" not in dg_after_desk["multi_pc_activities"]["nodes"]
+        assert "notebook" in dg_after_desk["multi_pc_activities"]["nodes"]
+
+        code_fa, res_fa = _http_json(
+            daemon.base_url,
+            "/v1/memory/forget_activity",
+            method="POST",
+            payload={"hours": 24, "include_chat_turns": False},
+        )
+        assert code_fa == 200 and res_fa["deleted_murmurs"] >= 1 and res_fa["deleted_episodes"] >= 1
+        assert daemon.db.count_episodes() == 0
+
+        print(
+            f"[PASS] Check 8: Phase 9 recall ({rec['latency_ms']:.2f}ms), DailyDigest ({dg['latency_ms']:.2f}ms), "
+            f"3-layer multi-turn chat ({mc2['injected_chars']}c<=1600c), floor 0B & forget_activity"
+        )
+    finally:
+        if mock_engram_srv is not None:
+            mock_engram_srv.shutdown()
+            mock_engram_srv.server_close()
+        if daemon is not None:
+            daemon.stop()
+        _rmtree_force(tmp_dir)
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -970,7 +1319,8 @@ def main() -> int:
     check_5_murmur_feedback_and_preference_learning()
     check_6_gui_i18n_html_and_public_export()
     check_7_fine_grained_browser_activity_and_dedup()
-    print("=== Suite #16 (test_taxonomy_recall_and_murmur_observer.py): 7/7 CHECKS PASS ===")
+    check_8_phase9_recall_rerank_daily_digest_and_forget()
+    print("=== Suite #16 (test_taxonomy_recall_and_murmur_observer.py): 8/8 CHECKS PASS ===")
     return 0
 
 

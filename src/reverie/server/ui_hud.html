@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Reverie — Ambient Companion HUD v0.8.0</title>
+<title>Reverie — Ambient Companion HUD v0.10.0</title>
 <style>
 :root {
   --bg: #0b0f1a;
@@ -304,8 +304,9 @@ details summary {
     <div class="brand">
       <span id="connDot" class="dot"></span>
       <span>Reverie</span>
-      <span class="badge ver">v0.8.0</span>
+      <span class="badge ver">v0.10.0</span>
       <span id="focusBadge" class="badge">MICRO_PAUSE</span>
+      <span id="embodiedBadge" class="badge hidden"></span>
       <span id="projectBadge" class="badge">project: -</span>
       <a href="/avatar" target="_blank" rel="noopener" class="btn sm" style="text-decoration:none;">🎭 Avatar Stage</a>
       <button id="btnLang" class="btn sm" type="button">日本語 | EN</button>
@@ -352,6 +353,7 @@ details summary {
 
   <div class="card quick-bar">
     <button id="btnScreenAsk" class="btn primary" type="button">👁 画面を聞く</button>
+    <button id="btnDailyDigest" class="btn" type="button">📝 今日のふりかえり</button>
     <button id="btnVoiceToggle" class="btn" type="button">🎙 音声通訳 / 雑談</button>
     <button id="btnBargeIn" class="btn danger" type="button">🔇 Barge-In</button>
     <span id="quickStatus" class="meta-line" style="margin-left:auto;align-self:center;"></span>
@@ -370,6 +372,18 @@ details summary {
   <div id="actionsCard" class="card hidden">
     <div class="meta-line" style="margin-bottom:6px;">Approved Actions ＆ ロールバック履歴</div>
     <div id="actionsList" class="mini-list"></div>
+  </div>
+
+  <div id="commitmentsCard" class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+      <span id="cmtTitle" class="meta-line">秘書の約束・タスク</span>
+      <span id="cmtCount" class="badge">0</span>
+    </div>
+    <form id="cmtForm" class="chat-form" style="margin-bottom:6px;">
+      <input id="cmtInput" class="chat-input" type="text" placeholder="約束・リマインドを追加（例: 30分後にビルド確認）" autocomplete="off">
+      <button id="btnCmtAdd" class="btn sm primary" type="submit">追加</button>
+    </form>
+    <div id="cmtList" class="mini-list"></div>
   </div>
 
   <div class="card">
@@ -460,6 +474,11 @@ details summary {
     ja: {
       langBtn: "日本語 | EN",
       screenAsk: "👁 画面を聞く",
+      dailyDigest: "📝 今日のふりかえり",
+      digestBusy: "今日のふりかえりを集計中...",
+      memBoth: "[記憶参照: {n}シャード・直近行動ログ]",
+      memShards: "[記憶参照: {n}シャード]",
+      memAct: "[記憶参照: 直近行動ログ]",
       voiceToggle: "🎙 音声通訳 / 雑談",
       bargeIn: "🔇 Barge-In",
       send: "送信",
@@ -477,6 +496,11 @@ details summary {
     en: {
       langBtn: "EN | 日本語",
       screenAsk: "👁 Screen Ask",
+      dailyDigest: "📝 Daily Digest",
+      digestBusy: "Building daily digest...",
+      memBoth: "[Memory: {n} shards + activity log]",
+      memShards: "[Memory: {n} shards]",
+      memAct: "[Memory: activity log]",
       voiceToggle: "🎙 Voice / Chat",
       bargeIn: "🔇 Barge-In",
       send: "Send",
@@ -493,12 +517,25 @@ details summary {
     }
   };
 
+  function fmtMemBadge(mc) {
+    if (!mc || typeof mc !== "object") return "";
+    const s = HUD_I18N[uiLang];
+    const n = Array.isArray(mc.recalled_shards) && mc.recalled_shards.length
+      ? mc.recalled_shards.length : (Number(mc.recalled_hit_count) || 0);
+    const act = Boolean(mc.used_activity_digest);
+    if (n > 0 && act) return s.memBoth.replace("{n}", String(n));
+    if (n > 0) return s.memShards.replace("{n}", String(n));
+    if (act) return s.memAct;
+    return "";
+  }
+
   function applyHudLang(lang) {
     uiLang = lang === "ja" ? "ja" : "en";
     document.documentElement.lang = uiLang;
     const s = HUD_I18N[uiLang];
     document.getElementById("btnLang").textContent = s.langBtn;
     document.getElementById("btnScreenAsk").textContent = s.screenAsk;
+    document.getElementById("btnDailyDigest").textContent = s.dailyDigest;
     document.getElementById("btnVoiceToggle").textContent = s.voiceToggle;
     document.getElementById("btnBargeIn").textContent = s.bargeIn;
     document.getElementById("btnChatSend").textContent = s.send;
@@ -737,12 +774,14 @@ details summary {
         applyHudLang(st.ui_prefs.lang);
       }
       renderBrainBanner(st.brain_link || { brain_link_state: st.brain_link_state || (st.engram_online ? "paired_online" : "standalone_demo") });
+      renderEmbodied(st.embodied_state);
       syncPolicyUI(st.policy, st.active_unlocks);
       renderScheduler(st.scheduler);
       renderProposals();
       renderModsAndGlossary();
       loadActions();
       loadJobs();
+      loadCommitments();
     } catch (_) {
       document.getElementById("connDot").classList.remove("online");
     }
@@ -1064,6 +1103,25 @@ details summary {
     setStatusText("");
   };
 
+  document.getElementById("btnDailyDigest").onclick = async () => {
+    setStatusText(HUD_I18N[uiLang].digestBusy);
+    try {
+      const res = await api("/v1/memory/daily_digest", "POST", {
+        hours: 24,
+        narrate: true,
+        crystallize: false,
+        play_audio: document.getElementById("playAudio").checked,
+        lang: uiLang
+      });
+      const badge = fmtMemBadge(res.memory_context);
+      const txt = (res.reply || (res.digest && res.digest.narrative_summary) || "(no digest)") + (badge ? " " + badge : "");
+      appendMsg("assistant", txt);
+    } catch (_) {
+      appendMsg("assistant", "Daily digest failed.");
+    }
+    setStatusText("");
+  };
+
   document.getElementById("btnVoiceToggle").onclick = async () => {
     if (!captureActive) {
       await api("/v1/sensory/capture/start", "POST", { source: "mic", play_audio: false });
@@ -1119,9 +1177,86 @@ details summary {
       play_audio: document.getElementById("playAudio").checked,
       stream_tts: document.getElementById("streamTts").checked
     });
-    appendMsg("assistant", res.reply || "(応答なし)");
+    const memBadge = fmtMemBadge(res.memory_context);
+    const resBadge = fmtResearchBadge(res.research_context);
+    const badges = [memBadge, resBadge].filter(Boolean).join(" ");
+    appendMsg("assistant", (res.reply || "(応答なし)") + (badges ? " " + badges : ""));
     if (res.active_unlocks) { activeUnlocks = res.active_unlocks; renderUnlockBadge(); }
     if (res.route === "glossary_upsert") renderModsAndGlossary();
+    if (res.route === "commitment") loadCommitments();
+  };
+
+  function renderEmbodied(es) {
+    const b = document.getElementById("embodiedBadge");
+    if (!b || !es || typeof es !== "object") return;
+    const st = String(es.state || "idle_relax").toLowerCase();
+    const txt = String(uiLang === "ja" ? (es.badge_ja || "") : (es.badge_en || "")).trim();
+    if (!txt || st === "idle_relax" || st === "idle_wander") {
+      b.classList.add("hidden");
+      b.textContent = "";
+    } else {
+      b.textContent = txt;
+      b.classList.remove("hidden");
+    }
+  }
+
+  function fmtResearchBadge(rc) {
+    if (!rc || !rc.used || !Array.isArray(rc.sources) || !rc.sources.length) return "";
+    const counts = { url: 0, web: 0, local: 0 };
+    rc.sources.forEach((s) => {
+      const k = String(s.kind || "");
+      if (k === "url" || k === "x_post") counts.url++;
+      else if (k === "web") counts.web++;
+      else counts.local++;
+    });
+    const parts = [];
+    if (counts.url) parts.push((uiLang === "ja" ? "URL " + counts.url + "件" : counts.url + " URL"));
+    if (counts.web) parts.push((uiLang === "ja" ? "Web " + counts.web + "件" : counts.web + " Web"));
+    if (counts.local) parts.push((uiLang === "ja" ? "記憶 " + counts.local + "件" : counts.local + " Local"));
+    if (!parts.length) return "";
+    return uiLang === "ja" ? "[調査根拠: " + parts.join(" / ") + "]" : "[Sources: " + parts.join(" / ") + "]";
+  }
+
+  async function loadCommitments() {
+    try {
+      const r = await api("/v1/commitments?status=open&limit=12");
+      const items = Array.isArray(r.commitments) ? r.commitments : [];
+      document.getElementById("cmtCount").textContent = String(items.length);
+      document.getElementById("cmtTitle").textContent = uiLang === "ja" ? "秘書の約束・タスク" : "Tasks & Reminders";
+      const list = document.getElementById("cmtList");
+      list.innerHTML = "";
+      if (!items.length) {
+        list.innerHTML = '<div class="meta-line">' + (uiLang === "ja" ? "未完了の約束はありません" : "No open reminders") + "</div>";
+        return;
+      }
+      items.slice(0, 8).forEach((c) => {
+        const row = document.createElement("div");
+        row.className = "list-row";
+        const sp = document.createElement("span");
+        sp.textContent = (c.priority === "high" ? "★ " : "") + (c.title || "");
+        const btn = document.createElement("button");
+        btn.className = "btn sm";
+        btn.type = "button";
+        btn.textContent = "✓";
+        btn.onclick = async () => {
+          await api("/v1/commitments/update", "POST", { commitment_id: c.commitment_id, action: "complete" });
+          loadCommitments();
+        };
+        row.appendChild(sp);
+        row.appendChild(btn);
+        list.appendChild(row);
+      });
+    } catch (_) {}
+  }
+
+  document.getElementById("cmtForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById("cmtInput");
+    const title = inp.value.trim();
+    if (!title) return;
+    inp.value = "";
+    await api("/v1/commitments", "POST", { title, source: "hud" });
+    loadCommitments();
   };
 
   const P2_EVENTS = ["job_queued", "job_progress", "job_completed_callback",
@@ -1141,6 +1276,17 @@ details summary {
         const nm = d.type || ev.type;
         if (nm === "ui_prefs_updated" && (d.lang === "ja" || d.lang === "en")) {
           applyHudLang(d.lang);
+          return;
+        }
+        if (nm === "embodied_state") {
+          renderEmbodied(d);
+          return;
+        }
+        if (nm === "commitment_updated" || nm === "commitment_reminder") {
+          loadCommitments();
+          if (nm === "commitment_reminder" && d.message) {
+            document.getElementById("captionLine").textContent = d.message;
+          }
           return;
         }
         if (nm === "ambient_murmur") {
@@ -1177,6 +1323,7 @@ details summary {
      "screen_translate", "tts_speech", "live_caption",
      "translate", "partner_reply", "ambient_proposal", "state_change",
      "policy_change", "privacy_unlock_change", "sleep_consolidated", "build_log_error", "ambient_murmur",
+     "embodied_state", "commitment_updated", "commitment_reminder",
      "avatar_state_change", "tts_speech_chunk", "tts_stop", "stop_tts", "barge_in", "tts_stopped", "ui_prefs_updated"].concat(P2_EVENTS).forEach((t) => {
       es.addEventListener(t, onPayload);
     });

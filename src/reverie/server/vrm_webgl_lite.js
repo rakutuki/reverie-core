@@ -1,38 +1,38 @@
-/* Reverie Zero-CDN WebGL2 VRM 0.x / 1.0 Lite Renderer (v0.8.0) */
+/* Reverie Zero-CDN WebGL2 VRM 0.x / 1.0 Lite Renderer (v0.10.0) */
 (function(G){
 "use strict";
-const VERSION="0.8.0",GLB_MAGIC=0x46546C67,CHUNK_JSON=0x4E4F534A,CHUNK_BIN=0x004E4942;
+const VERSION="0.10.0",GLB_MAGIC=0x46546C67,CHUNK_JSON=0x4E4F534A,CHUNK_BIN=0x004E4942;
 const CI={5120:[Int8Array,1,"getInt8",127],5121:[Uint8Array,1,"getUint8",255],5122:[Int16Array,2,"getInt16",32767],5123:[Uint16Array,2,"getUint16",65535],5125:[Uint32Array,4,"getUint32",4294967295],5126:[Float32Array,4,"getFloat32",1]};
 const TC={SCALAR:1,VEC2:2,VEC3:3,VEC4:4,MAT2:4,MAT3:9,MAT4:16};
-const F32=a=>new Float32Array(a),clamp=(v,a,b)=>v<a?a:v>b?b:v,isU=n=>typeof n==="number"&&Number.isSafeInteger(n)&&n>=0;
+const F32=a=>new Float32Array(a),clamp=(v,a,b)=>v<a?a:v>b?b:v,isN=x=>typeof x==="number",isA=Array.isArray,isU=n=>isN(n)&&Number.isSafeInteger(n)&&n>=0;
 const MAX_ACC_ELEMS=16777216,MAX_ACC_BYTES=67108864,MAX_NODES=65536,MAX_SKIN_JOINTS=1024;
-const rng=m=>{throw new RangeError(m);};
+const rng=m=>{throw new RangeError(m);},pg=m=>rng("parseGlb: "+m),ra=m=>rng("readAccessor: "+m);
 
 function parseGlb(buf){
 if(!(buf instanceof ArrayBuffer))throw new TypeError("parseGlb: expected ArrayBuffer");
 const bl=buf.byteLength;
-if(bl<20)rng("parseGlb: buffer too short ("+bl+")");
+if(bl<20)pg("buffer too short ("+bl+")");
 const dv=new DataView(buf),magic=dv.getUint32(0,true);
-if(magic!==GLB_MAGIC)rng("parseGlb: bad magic 0x"+magic.toString(16));
+if(magic!==GLB_MAGIC)pg("bad magic 0x"+magic.toString(16));
 const ver=dv.getUint32(4,true);
-if(ver!==2)rng("parseGlb: unsupported version "+ver);
+if(ver!==2)pg("unsupported version "+ver);
 const tot=dv.getUint32(8,true);
-if(tot<20||tot>bl)rng("parseGlb: totalLength OOB ("+tot+"/"+bl+")");
+if(tot<20||tot>bl)pg("totalLength OOB ("+tot+"/"+bl+")");
 let off=12;
-if(off+8>tot)rng("parseGlb: missing JSON header");
+if(off+8>tot)pg("missing JSON header");
 const jLen=dv.getUint32(off,true),jType=dv.getUint32(off+4,true);off+=8;
-if(jType!==CHUNK_JSON)rng("parseGlb: first chunk not JSON");
-if(off+jLen>tot)rng("parseGlb: JSON chunk OOB");
+if(jType!==CHUNK_JSON)pg("first chunk not JSON");
+if(off+jLen>tot)pg("JSON chunk OOB");
 const jb=new Uint8Array(buf,off,jLen);
 const jt=typeof TextDecoder!=="undefined"?new TextDecoder("utf-8").decode(jb):String.fromCharCode.apply(null,jb);
 const gltf=JSON.parse(jt.replace(/\0+$/,""));
-if(!gltf||typeof gltf!=="object")rng("parseGlb: invalid JSON root");
+if(!gltf||typeof gltf!=="object")pg("invalid JSON root");
 off+=jLen;
 let bin=null;
 while(off<tot){
-if(off+8>tot)rng("parseGlb: truncated chunk header");
+if(off+8>tot)pg("truncated chunk header");
 const cLen=dv.getUint32(off,true),cType=dv.getUint32(off+4,true);off+=8;
-if(off+cLen>tot)rng("parseGlb: chunk OOB");
+if(off+cLen>tot)pg("chunk OOB");
 if(cType===CHUNK_BIN&&bin===null)bin=new Uint8Array(buf,off,cLen);
 off+=cLen;
 }
@@ -43,15 +43,15 @@ function toU8(b){
 if(b instanceof Uint8Array)return b;
 if(b instanceof ArrayBuffer)return new Uint8Array(b);
 if(ArrayBuffer.isView(b))return new Uint8Array(b.buffer,b.byteOffset,b.byteLength);
-rng("readAccessor: invalid bin");
+ra("invalid bin");
 }
 function chkBv(g,blen,i){
 const bvs=g&&g.bufferViews;
-if(!Array.isArray(bvs)||!isU(i)||i>=bvs.length)rng("readAccessor: bufferView OOB ("+i+")");
+if(!isA(bvs)||!isU(i)||i>=bvs.length)ra("bufferView OOB ("+i+")");
 const bv=bvs[i];
-if(!bv||typeof bv!=="object")rng("readAccessor: bad bufferView");
+if(!bv||typeof bv!=="object")ra("bad bufferView");
 const bo=bv.byteOffset===undefined?0:bv.byteOffset,bl=bv.byteLength;
-if(!isU(bo)||!isU(bl)||bo+bl>blen)rng("readAccessor: bufferView range OOB");
+if(!isU(bo)||!isU(bl)||bo+bl>blen)ra("bufferView range OOB");
 return{bv,bo,bl};
 }
 function rdEl(dv,base,cnt,cc,st,ci,out){
@@ -60,39 +60,39 @@ for(let i=0,d=0;i<cnt;i++){const r=base+i*st;for(let c=0;c<cc;c++)out[d++]=le?dv
 }
 function readAccessor(g,bin,idx){
 const accs=g&&g.accessors;
-if(!Array.isArray(accs)||!isU(idx)||idx>=accs.length)rng("readAccessor: accessor OOB ("+idx+")");
+if(!isA(accs)||!isU(idx)||idx>=accs.length)ra("accessor OOB ("+idx+")");
 const acc=accs[idx];
-if(!acc||typeof acc!=="object")rng("readAccessor: bad accessor");
+if(!acc||typeof acc!=="object")ra("bad accessor");
 const ci=CI[acc.componentType],cc=TC[acc.type];
-if(!ci)rng("readAccessor: bad componentType "+acc.componentType);
-if(!cc)rng("readAccessor: bad type "+acc.type);
-if(!isU(acc.count))rng("readAccessor: bad count "+acc.count);
+if(!ci)ra("bad componentType "+acc.componentType);
+if(!cc)ra("bad type "+acc.type);
+if(!isU(acc.count))ra("bad count "+acc.count);
 const u8=toU8(bin),eb=cc*ci[1],tot=acc.count*cc;
-if(!isU(tot)||tot>MAX_ACC_ELEMS||tot*ci[1]>MAX_ACC_BYTES)rng("readAccessor: allocation cap exceeded");
+if(!isU(tot)||tot>MAX_ACC_ELEMS||tot*ci[1]>MAX_ACC_BYTES)ra("allocation cap exceeded");
 let out;
 if(acc.bufferView!==undefined&&acc.bufferView!==null){
 const v=chkBv(g,u8.byteLength,acc.bufferView),ao=acc.byteOffset===undefined?0:acc.byteOffset;
-if(!isU(ao)||ao>v.bl)rng("readAccessor: bad byteOffset");
+if(!isU(ao)||ao>v.bl)ra("bad byteOffset");
 const st=v.bv.byteStride===undefined?eb:v.bv.byteStride;
-if(!isU(st)||st<eb)rng("readAccessor: bad byteStride");
+if(!isU(st)||st<eb)ra("bad byteStride");
 const req=acc.count===0?ao:ao+(acc.count-1)*st+eb;
-if(req>v.bl||v.bo+req>u8.byteLength)rng("readAccessor: range OOB");
+if(req>v.bl||v.bo+req>u8.byteLength)ra("range OOB");
 const abs=u8.byteOffset+v.bo+ao;
 if(st===eb&&!acc.sparse&&abs%ci[1]===0)out=new ci[0](u8.buffer,abs,tot);
 else{out=new ci[0](tot);rdEl(new DataView(u8.buffer,u8.byteOffset,u8.byteLength),v.bo+ao,acc.count,cc,st,ci,out);}
 }else out=new ci[0](tot);
 if(acc.sparse){
 const sp=acc.sparse;
-if(!sp||typeof sp!=="object"||!isU(sp.count)||sp.count>acc.count||!sp.indices||!sp.values)rng("readAccessor: bad sparse");
+if(!sp||typeof sp!=="object"||!isU(sp.count)||sp.count>acc.count||!sp.indices||!sp.values)ra("bad sparse");
 const ic=sp.indices.componentType,ici=CI[ic];
-if(!ici||(ic!==5121&&ic!==5123&&ic!==5125))rng("readAccessor: bad sparse index type");
+if(!ici||(ic!==5121&&ic!==5123&&ic!==5125))ra("bad sparse index type");
 const iv=chkBv(g,u8.byteLength,sp.indices.bufferView),io=sp.indices.byteOffset===undefined?0:sp.indices.byteOffset;
-if(!isU(io)||io+sp.count*ici[1]>iv.bl)rng("readAccessor: sparse indices OOB");
+if(!isU(io)||io+sp.count*ici[1]>iv.bl)ra("sparse indices OOB");
 const vv=chkBv(g,u8.byteLength,sp.values.bufferView),vo=sp.values.byteOffset===undefined?0:sp.values.byteOffset;
-if(!isU(vo)||vo+sp.count*eb>vv.bl)rng("readAccessor: sparse values OOB");
+if(!isU(vo)||vo+sp.count*eb>vv.bl)ra("sparse values OOB");
 const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength),si=new ici[0](sp.count),sv=new ci[0](sp.count*cc);
 rdEl(dv,iv.bo+io,sp.count,1,ici[1],ici,si);rdEl(dv,vv.bo+vo,sp.count,cc,eb,ci,sv);
-for(let i=0;i<sp.count;i++){const t=si[i];if(t<0||t>=acc.count)rng("readAccessor: sparse idx OOB");for(let c=0;c<cc;c++)out[t*cc+c]=sv[i*cc+c];}
+for(let i=0;i<sp.count;i++){const t=si[i];if(t<0||t>=acc.count)ra("sparse idx OOB");for(let c=0;c<cc;c++)out[t*cc+c]=sv[i*cc+c];}
 }
 return out;
 }
@@ -183,26 +183,28 @@ rgb+=u_rc*pow(clamp(1.-max(dot(N,V),0.),0.,1.),3.6)*(.28+.45*lit);
 o=vec4(rgb*c.a,c.a);
 }`;
 
-const VRM0_MAP={a:"aa",aa:"aa",i:"ih",ih:"ih",u:"ou",ou:"ou",e:"ee",ee:"ee",o:"oh",oh:"oh",blink:"blink",blink_l:"blinkLeft",blinkleft:"blinkLeft",blink_r:"blinkRight",blinkright:"blinkRight",joy:"happy",happy:"happy",fun:"relaxed",relaxed:"relaxed",sorrow:"sad",sad:"sad",angry:"angry",surprised:"surprised",neutral:"neutral"};
-const EMO_MAP={neutral:{},warm:{happy:.45,relaxed:.25},gentle:{relaxed:.55,happy:.2},cheerful:{happy:.85},happy:{happy:.85},relaxed:{relaxed:.7},proud:{happy:.35,relaxed:.3},curious:{surprised:.45},surprised:{surprised:.8},sleepy:{relaxed:.4,blink:.45},worried:{sad:.55},sad:{sad:.75},angry:{angry:.75}};
-const AXES={X:[1,0,0],Y:[0,1,0],Z:[0,0,1],PositiveX:[1,0,0],NegativeX:[-1,0,0],PositiveY:[0,1,0],NegativeY:[0,-1,0],PositiveZ:[0,0,1],NegativeZ:[0,0,-1]};
 const VMAP={a:"aa",aa:"aa",i:"ih",ih:"ih",u:"ou",ou:"ou",e:"ee",ee:"ee",o:"oh",oh:"oh"};
+const VOWS=["aa","ih","ou","ee","oh"],BKS=["blink","blinkLeft","blinkRight"];
+const VRM0_MAP=Object.assign({blink:"blink",blink_l:"blinkLeft",blinkleft:"blinkLeft",blink_r:"blinkRight",blinkright:"blinkRight",joy:"happy",happy:"happy",fun:"relaxed",relaxed:"relaxed",sorrow:"sad",sad:"sad",angry:"angry",surprised:"surprised",neutral:"neutral"},VMAP);
+const E_SR=["serious",{serious:.85},{angry:.25}],E_JT=["jitome",{jitome:.85},{relaxed:.5}],E_SP=["sparkle",{sparkle:.8,happy:.55},{happy:.9}];
+const EMO_MAP={neutral:{},warm:["shy",{happy:.35,shy:.55},{happy:.45,relaxed:.25}],gentle:{relaxed:.55,happy:.2},cheerful:["sparkle",{happy:.75,sparkle:.65},{happy:.85}],happy:{happy:.85},relaxed:{relaxed:.7},proud:["smug",{smug:.75,happy:.25},{happy:.35,relaxed:.3}],curious:{surprised:.45},surprised:{surprised:.8},sleepy:{relaxed:.4,blink:.45},worried:["teary",{sad:.45,teary:.55},{sad:.55}],sad:{sad:.75},angry:{angry:.75},shy:["shy",{shy:.85,happy:.2},{happy:.35,relaxed:.3}],serious:E_SR,focused:E_SR,jitome:E_JT,teasing:E_JT,sparkle:E_SP,excited:E_SP,smug:["smug",{smug:.8,happy:.2},{happy:.35,relaxed:.3}],teary:["teary",{teary:.8,sad:.35},{sad:.7}]};
+const AXES={X:[1,0,0],Y:[0,1,0],Z:[0,0,1],PositiveX:[1,0,0],NegativeX:[-1,0,0],PositiveY:[0,1,0],NegativeY:[0,-1,0],PositiveZ:[0,0,1],NegativeZ:[0,0,-1]};
 function addDelta(dst,m,w){const ix=m.ix,vl=m.vl;for(let k=0;k<ix.length;k++){const o=ix[k]*3,s=k*3;dst[o]+=vl[s]*w;dst[o+1]+=vl[s+1]*w;dst[o+2]+=vl[s+2]*w;}}
 
 class VrmStageRenderer{
 constructor(canvas,opts){
 this.canvas=canvas;this.opts=opts||{};this._disposed=false;
 const gl=canvas.getContext("webgl2",{alpha:true,antialias:true,premultipliedAlpha:true,depth:true});
-if(!gl)throw new Error("WebGL2 context unavailable");
+if(!gl||(gl.isContextLost&&gl.isContextLost()))throw new Error("WebGL2 context unavailable");
 this.gl=gl;this._res={b:[],v:[],t:[],s:[],p:[]};this._initProg();
 this._white=this._solidTex(255,255,255,255);this._dummyJ=this._jointTex(1);
 this.nodes=[];this.roots=[];this.order=[];this.constraints=[];this.skins=[];this.prims=[];this.mats=[];this.texs=[];
-this.humanoid={};this.exprs={};this.vrmVersion=0;this._loaded=false;this._rootYaw=0;this._armPose=[];
+this.humanoid={};this.exprs={};this.exprMeta={};this.vrmVersion=0;this._loaded=false;this._rootYaw=0;this._armPose=[];
 this._eye=F32([0,1.35,1.5]);this._tgt=F32([0,1.25,0]);
 this._vx=0;this._vy=0;this._vz=1;this._pe=F32(3);this._pt=F32(3);
 this._view=m4Id(F32(16));this._proj=m4Id(F32(16));this._vp=m4Id(F32(16));
 this._t=0;this._lipV="n";this._lipO=0;this._blL=0;this._blR=0;this._emo="neutral";
-this._gx=0;this._gy=0;this._cgx=0;this._cgy=0;this._ec={};
+this._gx=0;this._gy=0;this._cgx=0;this._cgy=0;this._ec={};this._lkM=1;
 this._q1=F32(4);this._q2=F32(4);this._q3=F32(4);this._v1=F32(3);this._v2=F32(3);this._m1=F32(16);
 }
 _sh(type,src){
@@ -215,7 +217,7 @@ const gl=this.gl,p=gl.createProgram();
 gl.attachShader(p,this._sh(gl.VERTEX_SHADER,VS));gl.attachShader(p,this._sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(p);
 if(!gl.getProgramParameter(p,gl.LINK_STATUS)){const e=gl.getProgramInfoLog(p)||"link error";gl.deleteProgram(p);throw new Error(e);}
 this._res.p.push(p);this._prog=p;this._u={};
-for(const n of ["u_vp","u_m","u_sk","u_jc","u_jt","u_tex","u_bc","u_sc","u_rc","u_ld","u_cp","u_tn","u_sh","u_ac","u_mk"])this._u[n]=gl.getUniformLocation(p,n);
+for(const n of "u_vp u_m u_sk u_jc u_jt u_tex u_bc u_sc u_rc u_ld u_cp u_tn u_sh u_ac u_mk".split(" "))this._u[n]=gl.getUniformLocation(p,n);
 }
 _solidTex(r,g,b,a){
 const gl=this.gl,T=gl.TEXTURE_2D,t=gl.createTexture();gl.bindTexture(T,t);
@@ -239,7 +241,7 @@ for(const v of this._res.v)gl.deleteVertexArray(v);
 for(const t of this._res.t)if(!keep.has(t))gl.deleteTexture(t);
 this._res.b=[];this._res.v=[];this._res.t=[this._white,this._dummyJ];
 this.nodes=[];this.roots=[];this.order=[];this.constraints=[];this.skins=[];this.prims=[];this.mats=[];this.texs=[];
-this.humanoid={};this.exprs={};this._armPose=[];this._loaded=false;
+this.humanoid={};this.exprs={};this.exprMeta={};this._armPose=[];this._ec={};this._lkM=1;this._loaded=false;
 }
 async load(src){return typeof src==="string"?this.loadFromUrl(src):this.loadFromArrayBuffer(src);}
 async loadFromUrl(url){
@@ -299,35 +301,35 @@ for(const b of bms)if(b&&b.close)b.close();
 _loadMats(gltf){
 const v0p=(gltf.extensions&&gltf.extensions.VRM&&gltf.extensions.VRM.materialProperties)||[];
 this.mats=(gltf.materials||[]).map((m,i)=>{
-const pbr=(m&&m.pbrMetallicRoughness)||{},bc=Array.isArray(pbr.baseColorFactor)?pbr.baseColorFactor:[1,1,1,1];
+const pbr=(m&&m.pbrMetallicRoughness)||{},bc=isA(pbr.baseColorFactor)?pbr.baseColorFactor:[1,1,1,1];
 let ti=pbr.baseColorTexture?pbr.baseColorTexture.index:-1,sc=[.78,.74,.84],rc=[.22,.28,.42],tn=.72,sh=-.05;
-let ds=!!(m&&m.doubleSided),am=(m&&m.alphaMode)||"OPAQUE",ac=m&&typeof m.alphaCutoff==="number"?m.alphaCutoff:.5;
+let ds=!!(m&&m.doubleSided),am=(m&&m.alphaMode)||"OPAQUE",ac=m&&isN(m.alphaCutoff)?m.alphaCutoff:.5;
 const mt=m&&m.extensions&&m.extensions.VRMC_materials_mtoon;
 if(mt){
-if(Array.isArray(mt.shadeColorFactor))sc=mt.shadeColorFactor.slice(0,3);
-if(typeof mt.shadingToonyFactor==="number")tn=mt.shadingToonyFactor;
-if(typeof mt.shadingShiftFactor==="number")sh=mt.shadingShiftFactor;
-if(Array.isArray(mt.parametricRimColorFactor))rc=mt.parametricRimColorFactor.slice(0,3);
+if(isA(mt.shadeColorFactor))sc=mt.shadeColorFactor.slice(0,3);
+if(isN(mt.shadingToonyFactor))tn=mt.shadingToonyFactor;
+if(isN(mt.shadingShiftFactor))sh=mt.shadingShiftFactor;
+if(isA(mt.parametricRimColorFactor))rc=mt.parametricRimColorFactor.slice(0,3);
 }
 const v0=v0p[i];
 if(v0){
 const vp=v0.vectorProperties,tp=v0.textureProperties,fp=v0.floatProperties;
-if(vp){if(Array.isArray(vp._ShadeColor))sc=vp._ShadeColor.slice(0,3);if(Array.isArray(vp._RimColor))rc=vp._RimColor.slice(0,3);}
-if(tp&&typeof tp._MainTex==="number"&&ti<0)ti=tp._MainTex;
+if(vp){if(isA(vp._ShadeColor))sc=vp._ShadeColor.slice(0,3);if(isA(vp._RimColor))rc=vp._RimColor.slice(0,3);}
+if(tp&&isN(tp._MainTex)&&ti<0)ti=tp._MainTex;
 if(fp){if(fp._CullMode===0)ds=true;if(fp._BlendMode===1)am="MASK";else if(fp._BlendMode===2||fp._BlendMode===3)am="BLEND";}
 }
 return{bc:F32([bc[0],bc[1],bc[2],bc[3]!==undefined?bc[3]:1]),sc:F32(sc),rc:F32(rc),tn,sh,ds,am,ac,tex:ti>=0&&this.texs[ti]?this.texs[ti]:this._white};
 });
 }
 _loadNodes(gltf){
-const rawNodes=Array.isArray(gltf.nodes)?gltf.nodes:[];
+const rawNodes=isA(gltf.nodes)?gltf.nodes:[];
 if(rawNodes.length>MAX_NODES)rng("VRM node count exceeds limit");
 this.nodes=rawNodes.map((n,i)=>{
-const nd={idx:i,parent:-1,ch:Array.isArray(n.children)?n.children.slice():[],mesh:typeof n.mesh==="number"?n.mesh:-1,skin:typeof n.skin==="number"?n.skin:-1,
+const nd={idx:i,parent:-1,ch:isA(n.children)?n.children.slice():[],mesh:isN(n.mesh)?n.mesh:-1,skin:isN(n.skin)?n.skin:-1,
 rT:F32(n.translation||[0,0,0]),rR:qNorm(F32(4),n.rotation||[0,0,0,1]),rS:F32(n.scale||[1,1,1]),
 cT:F32(n.translation||[0,0,0]),cR:qNorm(F32(4),n.rotation||[0,0,0,1]),cS:F32(n.scale||[1,1,1]),
 loc:m4Id(F32(16)),w:m4Id(F32(16)),wR:F32([0,0,0,1])};
-if(Array.isArray(n.matrix)&&n.matrix.length===16){
+if(isA(n.matrix)&&n.matrix.length===16){
 const M=n.matrix;nd.rT.set([M[12],M[13],M[14]]);nd.cT.set(nd.rT);m4ToQ(nd.rR,M);nd.cR.set(nd.rR);
 nd.rS.set([Math.hypot(M[0],M[1],M[2])||1,Math.hypot(M[4],M[5],M[6])||1,Math.hypot(M[8],M[9],M[10])||1]);nd.cS.set(nd.rS);
 }
@@ -341,8 +343,8 @@ return nd;
 });
 const hasP=new Uint8Array(this.nodes.length);
 for(const n of this.nodes)for(const c of n.ch)if(this.nodes[c])hasP[c]=1;
-const sc=gltf.scenes&&gltf.scenes[typeof gltf.scene==="number"?gltf.scene:0];
-this.roots=sc&&Array.isArray(sc.nodes)?sc.nodes.filter(i=>this.nodes[i]):this.nodes.filter(n=>!hasP[n.idx]).map(n=>n.idx);
+const sc=gltf.scenes&&gltf.scenes[isN(gltf.scene)?gltf.scene:0];
+this.roots=sc&&isA(sc.nodes)?sc.nodes.filter(i=>this.nodes[i]):this.nodes.filter(n=>!hasP[n.idx]).map(n=>n.idx);
 const vis=new Uint8Array(this.nodes.length),ord=[];
 for(const r of this.roots){
 if(!this.nodes[r]||vis[r])continue;
@@ -360,39 +362,42 @@ this.order=ord;
 _loadHumanoid(gltf){
 const e=gltf.extensions||{},m={};
 if(e.VRMC_vrm&&e.VRMC_vrm.humanoid&&e.VRMC_vrm.humanoid.humanBones){
-const hb=e.VRMC_vrm.humanoid.humanBones;for(const k in hb)if(hb[k]&&typeof hb[k].node==="number")m[k]=hb[k].node;
-}else if(e.VRM&&e.VRM.humanoid&&Array.isArray(e.VRM.humanoid.humanBones)){
-for(const b of e.VRM.humanoid.humanBones)if(b&&b.bone&&typeof b.node==="number")m[b.bone]=b.node;
+const hb=e.VRMC_vrm.humanoid.humanBones;for(const k in hb)if(hb[k]&&isN(hb[k].node))m[k]=hb[k].node;
+}else if(e.VRM&&e.VRM.humanoid&&isA(e.VRM.humanoid.humanBones)){
+for(const b of e.VRM.humanoid.humanBones)if(b&&b.bone&&isN(b.node))m[b.bone]=b.node;
 }
 this.humanoid=m;
 }
 _loadExprs(gltf){
-const e=gltf.extensions||{},ex={},add=(k,b)=>{(ex[k]||(ex[k]=[])).push(b);};
+const e=gltf.extensions||{},ex={},em={},ov=v=>v==="block"?2:v==="blend"?1:0,add=(k,b)=>{(ex[k]||(ex[k]=[])).push(b);};
 if(e.VRMC_vrm&&e.VRMC_vrm.expressions){
 const gs=Object.assign({},e.VRMC_vrm.expressions.custom||{},e.VRMC_vrm.expressions.preset||{});
 for(const k in gs){
-const g=gs[k];if(!g||!Array.isArray(g.morphTargetBinds))continue;
-for(const b of g.morphTargetBinds)if(typeof b.node==="number"&&typeof b.index==="number")add(k,{n:b.node,m:-1,i:b.index,w:typeof b.weight==="number"?b.weight:1});
+const g=gs[k];if(!g)continue;
+const ob=ov(g.overrideBlink),om=ov(g.overrideMouth),ol=ov(g.overrideLookAt);
+if(ob||om||ol)em[k]=[ob,om,ol];
+if(!isA(g.morphTargetBinds))continue;
+for(const b of g.morphTargetBinds)if(isN(b.node)&&isN(b.index))add(k,{n:b.node,m:-1,i:b.index,w:isN(b.weight)?b.weight:1});
 }
 }
-if(e.VRM&&e.VRM.blendShapeMaster&&Array.isArray(e.VRM.blendShapeMaster.blendShapeGroups)){
+if(e.VRM&&e.VRM.blendShapeMaster&&isA(e.VRM.blendShapeMaster.blendShapeGroups)){
 for(const g of e.VRM.blendShapeMaster.blendShapeGroups){
-if(!g||!Array.isArray(g.binds))continue;
+if(!g||!isA(g.binds))continue;
 const rk=String(g.presetName&&g.presetName!=="unknown"?g.presetName:(g.name||"")).toLowerCase(),k=VRM0_MAP[rk]||rk;
 if(!k)continue;
-for(const b of g.binds)if(typeof b.mesh==="number"&&typeof b.index==="number")add(k,{n:-1,m:b.mesh,i:b.index,w:typeof b.weight==="number"?(b.weight>1?b.weight*.01:b.weight):1});
+for(const b of g.binds)if(isN(b.mesh)&&isN(b.index))add(k,{n:-1,m:b.mesh,i:b.index,w:isN(b.weight)?(b.weight>1?b.weight*.01:b.weight):1});
 }
 }
-this.exprs=ex;
+this.exprs=ex;this.exprMeta=em;
 }
 _loadSkins(gltf,bin){
 const maxTex=this.gl&&this.gl.getParameter?Number(this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE))||MAX_SKIN_JOINTS:MAX_SKIN_JOINTS;
 const maxJ=Math.min(MAX_SKIN_JOINTS,Math.max(1,maxTex));
 this.skins=(gltf.skins||[]).map(s=>{
-const js=Array.isArray(s.joints)?s.joints.slice():[];
+const js=isA(s.joints)?s.joints.slice():[];
 if(js.length>maxJ)rng("VRM skin joint count exceeds limit ("+js.length+")");
 let ibms;
-if(typeof s.inverseBindMatrices==="number")ibms=rdF32(gltf,bin,s.inverseBindMatrices);
+if(isN(s.inverseBindMatrices))ibms=rdF32(gltf,bin,s.inverseBindMatrices);
 else{ibms=F32(js.length*16);for(let i=0;i<js.length;i++)ibms[i*16]=ibms[i*16+5]=ibms[i*16+10]=ibms[i*16+15]=1;}
 return{js,ibms,data:F32(Math.max(1,js.length)*16),tex:this._jointTex(js.length)};
 });
@@ -422,24 +427,24 @@ for(const nd of this.nodes){
 if(nd.mesh<0||!ms[nd.mesh])continue;
 for(const p of (ms[nd.mesh].primitives||[])){
 if(p.mode!==undefined&&p.mode!==4)continue;
-const at=p.attributes||{};if(typeof at.POSITION!=="number")continue;
+const at=p.attributes||{};if(!isN(at.POSITION))continue;
 const pos=F32(rdF32(gltf,bin,at.POSITION)),vc=pos.length/3;
 let ix=null,it=0;
-if(typeof p.indices==="number"){
+if(isN(p.indices)){
 const r=readAccessor(gltf,bin,p.indices);
 if(r instanceof Uint8Array){ix=new Uint16Array(r);it=gl.UNSIGNED_SHORT;}
 else if(r instanceof Uint16Array){ix=r;it=gl.UNSIGNED_SHORT;}
 else{ix=new Uint32Array(r);it=gl.UNSIGNED_INT;}
 }
-const norm=typeof at.NORMAL==="number"?F32(rdF32(gltf,bin,at.NORMAL)):this._calcNorms(pos,ix);
-const uv=typeof at.TEXCOORD_0==="number"?rdF32(gltf,bin,at.TEXCOORD_0):F32(vc*2);
+const norm=isN(at.NORMAL)?F32(rdF32(gltf,bin,at.NORMAL)):this._calcNorms(pos,ix);
+const uv=isN(at.TEXCOORD_0)?rdF32(gltf,bin,at.TEXCOORD_0):F32(vc*2);
 let js=null,ws=null;
-if(nd.skin>=0&&typeof at.JOINTS_0==="number"&&typeof at.WEIGHTS_0==="number"){
+if(nd.skin>=0&&isN(at.JOINTS_0)&&isN(at.WEIGHTS_0)){
 const rj=readAccessor(gltf,bin,at.JOINTS_0);js=F32(rj.length);
 for(let i=0;i<rj.length;i++)js[i]=rj[i];
 ws=rdF32(gltf,bin,at.WEIGHTS_0);
 }
-const mps=(p.targets||[]).map(t=>({p:typeof t.POSITION==="number"?this._packDelta(rdF32(gltf,bin,t.POSITION)):null,n:typeof t.NORMAL==="number"?this._packDelta(rdF32(gltf,bin,t.NORMAL)):null}));
+const mps=(p.targets||[]).map(t=>({p:isN(t.POSITION)?this._packDelta(rdF32(gltf,bin,t.POSITION)):null,n:isN(t.NORMAL)?this._packDelta(rdF32(gltf,bin,t.NORMAL)):null}));
 const vao=gl.createVertexArray();gl.bindVertexArray(vao);this._res.v.push(vao);
 const hm=mps.length>0,hnm=mps.some(m=>!!m.n);
 const pb=vbo(pos,0,3,hm?DD:SD),nb=vbo(norm,1,3,hnm?DD:SD);vbo(uv,2,2,SD);
@@ -447,7 +452,7 @@ if(js&&ws){vbo(js,3,4,SD);vbo(ws,4,4,SD);}
 else{gl.disableVertexAttribArray(3);gl.vertexAttrib4f(3,0,0,0,0);gl.disableVertexAttribArray(4);gl.vertexAttrib4f(4,1,0,0,0);}
 if(ix){const eb=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,eb);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,ix,SD);this._res.b.push(eb);}
 gl.bindVertexArray(null);
-this.prims.push({ni:nd.idx,mi:nd.mesh,si:js?nd.skin:-1,vao,cnt:ix?ix.length:vc,it,mat:(typeof p.material==="number"&&this.mats[p.material])||defM,pb,nb,bp:pos,bn:norm,wp:hm?F32(pos):null,wn:hnm?F32(norm):null,hnm,mps,w:F32(mps.length),lw:F32(mps.length)});
+this.prims.push({ni:nd.idx,mi:nd.mesh,si:js?nd.skin:-1,vao,cnt:ix?ix.length:vc,it,mat:(isN(p.material)&&this.mats[p.material])||defM,pb,nb,bp:pos,bn:norm,wp:hm?F32(pos):null,wn:hnm?F32(norm):null,hnm,mps,w:F32(mps.length),lw:F32(mps.length)});
 }
 }
 this.prims.sort((a,b)=>(a.mat.am==="BLEND"?1:0)-(b.mat.am==="BLEND"?1:0));
@@ -458,7 +463,7 @@ const ui=this.humanoid[uK],li=this.humanoid[lK];if(ui===undefined||li===undefine
 const u=this.nodes[ui],l=this.nodes[li];if(!u||!l)continue;
 let dx=l.w[12]-u.w[12],dy=l.w[13]-u.w[13],dz=l.w[14]-u.w[14],ln=Math.hypot(dx,dy,dz);
 if(ln<1e-4||dy/ln<-.5)continue;
-let ax=-dz/ln,az=dx/ln,al=Math.hypot(ax,az);if(al<1e-4)continue;
+let ax=dz/ln,az=-dx/ln,al=Math.hypot(ax,az);if(al<1e-4)continue;
 const pR=u.parent>=0?this.nodes[u.parent].wR:[0,0,0,1],la=v3Rot(F32(3),ax/al,0,az/al,qConj(F32(4),pR));
 this._armPose.push({i:ui,q:qAxis(F32(4),la[0],la[1],la[2],.92)});
 }
@@ -491,7 +496,7 @@ const br=Math.sin(this._t*1.6),sw=Math.sin(this._t*.55)*.025,gx=this._cgx,gy=thi
 const sp=N[H.chest??H.spine];if(sp){qEuler(q,br*.018,0,sw*.4);qMul(sp.cR,sp.cR,q);}
 const nk=N[H.neck];if(nk){qEuler(q,gy*.06,gx*.09*ys,sw*.6);qMul(nk.cR,nk.cR,q);}
 const hd=N[H.head];if(hd){qEuler(q,gy*.12+br*.01,gx*.18*ys,sw);qMul(hd.cR,hd.cR,q);}
-for(const k of ["leftEye","rightEye"]){const ey=N[H[k]];if(ey){qEuler(q,gy*.14,gx*.18*ys,0);qMul(ey.cR,ey.cR,q);}}
+const lm=this._lkM;if(lm>.001)for(const k of ["leftEye","rightEye"]){const ey=N[H[k]];if(ey){qEuler(q,gy*.14*lm,gx*.18*ys*lm,0);qMul(ey.cR,ey.cR,q);}}
 }
 _evalConstraints(){
 if(!this.constraints.length)return;
@@ -522,7 +527,7 @@ if(n.parent>=0){const p=N[n.parent];m4Mul(n.w,p.w,n.loc);qMul(n.wR,p.wR,n.cR);}
 else{n.w.set(n.loc);n.wR.set(n.cR);}
 }
 }
-_updateXforms(pose){if(pose)this._applyPose();this._updateWorlds();if(pose&&this.constraints.length){this._evalConstraints();this._updateWorlds();}}
+_updateXforms(pose){if(pose)this._applyPose();this._updateWorlds();if(pose&&this.constraints.length){this._evalConstraints();this._updateWorlds();this._evalConstraints();this._updateWorlds();}}
 _updateSkins(){
 const gl=this.gl,N=this.nodes;
 for(const sk of this.skins){
@@ -532,8 +537,18 @@ gl.bindTexture(gl.TEXTURE_2D,sk.tex);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,4,Math
 }
 }
 _updateExprs(dt){
-const tgt={},emo=EMO_MAP[this._emo]||EMO_MAP.neutral,E=this.exprs;
+const raw=EMO_MAP[this._emo]||EMO_MAP.neutral,E=this.exprs,emo=isA(raw)?(E[raw[0]]?raw[1]:raw[2]):raw,tgt={};
+const al=1-Math.exp(-18*dt);
 for(const k in emo)tgt[k]=emo[k];
+let bM=1,mM=1,lM=1;
+for(const k of new Set(Object.keys(this._ec).concat(Object.keys(tgt)))){
+if(VOWS.includes(k)||BKS.includes(k))continue;
+const nv=(this._ec[k]||0)+((tgt[k]||0)-(this._ec[k]||0))*al,w=nv<.001?0:nv;
+this._ec[k]=w;
+const om=w>0&&this.exprMeta[k];
+if(om){if(om[0]===2)bM=0;else if(om[0]===1)bM*=1-w;if(om[1]===2)mM=0;else if(om[1]===1)mM*=1-w;if(om[2]===2)lM=0;else if(om[2]===1)lM*=1-w;}
+}
+this._lkM=lM;
 if(Math.abs(this._blL-this._blR)<.05&&E.blink)tgt.blink=Math.max(tgt.blink||0,(this._blL+this._blR)*.5);
 else{
 if(E.blinkLeft)tgt.blinkLeft=Math.max(tgt.blinkLeft||0,this._blL);
@@ -541,11 +556,8 @@ if(E.blinkRight)tgt.blinkRight=Math.max(tgt.blinkRight||0,this._blR);
 if(!E.blinkLeft&&!E.blinkRight&&E.blink)tgt.blink=Math.max(tgt.blink||0,(this._blL+this._blR)*.5);
 }
 const vk=VMAP[this._lipV];if(vk&&this._lipO>.01)tgt[vk]=clamp(this._lipO,0,1);
-const al=1-Math.exp(-18*dt);
-for(const k of new Set(Object.keys(this._ec).concat(Object.keys(tgt)))){
-const cur=this._ec[k]||0,tv=tgt[k]||0,nv=(k==="aa"||k==="ih"||k==="ou"||k==="ee"||k==="oh"||k.startsWith("blink"))?tv:(cur+(tv-cur)*al);
-this._ec[k]=nv<.001?0:nv;
-}
+for(const k of BKS){const tv=(tgt[k]||0)*bM;this._ec[k]=tv<.001?0:tv;}
+for(const k of VOWS){const tv=(tgt[k]||0)*mM;this._ec[k]=tv<.001?0:tv;}
 for(const p of this.prims)if(p.mps.length)p.w.fill(0);
 for(const k in this._ec){
 const w=this._ec[k];if(w<=.001)continue;
@@ -578,7 +590,7 @@ const gl=this.gl,T=gl.TEXTURE_2D,st=clamp(Number(dt)||.016,.001,.1);
 this._t+=st;const ga=1-Math.exp(-8*st);this._cgx+=(this._gx-this._cgx)*ga;this._cgy+=(this._gy-this._cgy)*ga;
 gl.viewport(0,0,this.canvas.width,this.canvas.height);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
 if(!this._loaded)return;
-this._updateXforms(true);this._updateSkins();this._updateExprs(st);
+this._updateExprs(st);this._updateXforms(true);this._updateSkins();
 m4Persp(this._proj,30*Math.PI/180,this.canvas.width/Math.max(1,this.canvas.height),.05,50);
 const pe=this._pe,pt=this._pt,dx=this._eye[0]-this._tgt[0],dy=this._eye[1]-this._tgt[1],dz=this._eye[2]-this._tgt[2],sc=(Math.hypot(dx,dy,dz)||1)*.45;
 pt[0]=this._tgt[0]-this._vx*sc;pt[1]=this._tgt[1]+this._vy*sc;pt[2]=this._tgt[2];
@@ -603,16 +615,19 @@ if(p.it)gl.drawElements(gl.TRIANGLES,p.cnt,p.it,0);else gl.drawArrays(gl.TRIANGL
 }
 gl.bindVertexArray(null);gl.depthMask(true);
 }
-dispose(){
+dispose(opts){
 if(this._disposed)return;
-this._disposed=true;const gl=this.gl;
-if(gl){
+this._disposed=true;const gl=this.gl,T=gl&&gl.TEXTURE_2D;
+if(gl&&!(gl.isContextLost&&gl.isContextLost())){
+gl.bindVertexArray(null);gl.useProgram(null);
 for(const b of this._res.b)gl.deleteBuffer(b);
 for(const v of this._res.v)gl.deleteVertexArray(v);
 for(const t of this._res.t)gl.deleteTexture(t);
 for(const s of this._res.s)gl.deleteShader(s);
 for(const p of this._res.p)gl.deleteProgram(p);
-const lose=gl.getExtension("WEBGL_lose_context");if(lose)lose.loseContext();
+gl.activeTexture(gl.TEXTURE1);gl.bindTexture(T,null);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(T,null);
+gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+if(opts&&opts.loseContext){const l=gl.getExtension("WEBGL_lose_context");if(l)l.loseContext();}
 }
 this._res={b:[],v:[],t:[],s:[],p:[]};this.nodes=[];this.prims=[];this.skins=[];this.texs=[];this.gl=null;this._loaded=false;
 }

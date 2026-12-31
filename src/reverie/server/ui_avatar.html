@@ -46,6 +46,7 @@ body.clean #subtitle{bottom:26px}
 <div id="badges">
   <span class="badge" id="badgeMode">procedural_2d</span>
   <span class="badge" id="badgeBrain">Brain: checking...</span>
+  <span class="badge" id="badgeEmbodied" hidden></span>
   <span class="badge warn" id="badgePower" hidden>POWER SAVER 12fps</span>
   <span class="badge" id="badgeLink">link: connecting</span>
 </div>
@@ -82,7 +83,7 @@ const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const lerp = (a, b, t) => a + (b - a) * t;
 const damp = (rate, dt) => 1 - Math.exp(-rate * dt);
 const cv = $("stageCanvas"), ctx = cv.getContext("2d");
-const vrmCv = $("vrmCanvas");
+let vrmCv = $("vrmCanvas");
 const eb = document.createElement("canvas"), ectx = eb.getContext("2d");
 const CW = 832, PH = 1248;
 const SCR_W = 1920, SCR_H = 1080;
@@ -169,7 +170,21 @@ const EMO = {
   proud: { blush: .2, brow: .4, tilt: -2.3, cap: .88 },
   curious: { blush: .05, brow: .5, asym: .6, tilt: 3, cap: 1 },
   sleepy: { blush: .3, brow: -.3, tilt: 2.6, cap: .42 },
-  worried: { blush: 0, brow: -.55, tilt: 1.5, cap: 1, sweat: 1 }
+  worried: { blush: 0, brow: -.55, tilt: 1.5, cap: 1, sweat: 1 },
+  happy: { blush: .55, brow: .55, tilt: -1.2, cap: .92 },
+  relaxed: { blush: .3, brow: -.1, tilt: 1.5, cap: .82 },
+  surprised: { blush: .1, brow: .85, tilt: -1.8, cap: 1 },
+  sad: { blush: 0, brow: -.65, tilt: 2.2, cap: .86, sweat: .5 },
+  angry: { blush: .25, brow: -.85, tilt: -2, cap: .9 },
+  shy: { blush: .88, brow: -.15, tilt: 2.4, cap: .86, sweat: .4 },
+  serious: { blush: 0, brow: -.5, tilt: -.8, cap: .92 },
+  focused: { blush: 0, brow: -.45, tilt: -.5, cap: .92 },
+  jitome: { blush: .1, brow: -.25, asym: .35, tilt: 1.2, cap: .58 },
+  teasing: { blush: .25, brow: .15, asym: .55, tilt: 2, cap: .72 },
+  sparkle: { blush: .5, brow: .7, tilt: -1.5, cap: 1, star: 1 },
+  excited: { blush: .6, brow: .75, tilt: -2, cap: 1, star: 1 },
+  smug: { blush: .2, brow: .35, asym: .5, tilt: -2.5, cap: .82 },
+  teary: { blush: .35, brow: -.6, tilt: 2, cap: .85, sweat: .8 }
 };
 let emoT = Object.assign({}, NEUTRAL), emoC = Object.assign({}, NEUTRAL);
 
@@ -435,6 +450,13 @@ async function activateVrm() {
       try { vrmRenderer.dispose(); } catch (e) { /* ignore */ }
       vrmRenderer = null; vrmLoadedUrl = "";
     }
+    const g = vrmCv.getContext("webgl2", { alpha: true, antialias: true, premultipliedAlpha: true, depth: true });
+    if (!g || (g.isContextLost && g.isContextLost())) {
+      const nc = document.createElement("canvas");
+      nc.id = vrmCv.id; nc.className = vrmCv.className;
+      nc.width = vrmCv.width; nc.height = vrmCv.height; nc.hidden = vrmCv.hidden;
+      vrmCv.replaceWith(nc); vrmCv = nc;
+    }
     tmp = new lite.VrmStageRenderer(vrmCv);
     await tmp.loadFromUrl(url);
     if (seq !== vrmLoadSeq) { tmp.dispose(); return false; }
@@ -583,6 +605,7 @@ function applyState(st) {
   fillProfiles();
   fillOutfits(st.available_outfits);
   if (st.power_saver_active !== undefined) setPower(st.power_saver_active);
+  if (st.embodied_state) applyEmbodied(st.embodied_state);
   syncUi();
 }
 async function fetchState() {
@@ -647,7 +670,7 @@ function setEmotion(name) {
   emoT = Object.assign({}, NEUTRAL, EMO[name]);
   V.emoName = name;
   V.emoUntil = name === "neutral" ? 0 : performance.now() + 30000;
-  if (name === "cheerful") V.starTimer = 1.8;
+  if (name === "cheerful" || name === "sparkle" || name === "excited") V.starTimer = 1.8;
 }
 function setGaze(xy) {
   if (!Array.isArray(xy) || xy.length < 2) return;
@@ -777,6 +800,10 @@ function onEvt(type, d) {
     if (subSpeech) { subSpeech = false; subHideAt = performance.now() + 1200; }
     return;
   }
+  if (type === "embodied_state") {
+    applyEmbodied(d);
+    return;
+  }
   if (type === "ambient_murmur") {
     showMurmurBubble(d);
     return;
@@ -820,7 +847,30 @@ function onEvt(type, d) {
     if (modeChanged) applyMode();
   }
 }
-const EVT_NAMES = ["tts_speech_chunk", "tts_stop", "barge_in", "stop_tts", "gaze_target_xy", "emotion", "emotion_hint", "avatar_state_change", "avatar_config_updated", "state_change", "ui_prefs_updated", "ambient_murmur"];
+const EVT_NAMES = ["tts_speech_chunk", "tts_stop", "barge_in", "stop_tts", "gaze_target_xy", "emotion", "emotion_hint", "avatar_state_change", "avatar_config_updated", "state_change", "ui_prefs_updated", "ambient_murmur", "embodied_state"];
+let embTimer = null;
+function applyEmbodied(d) {
+  if (!d || typeof d !== "object") return;
+  const st = String(d.state || "idle_relax").toLowerCase();
+  const b = $("badgeEmbodied");
+  const txt = String(A.lang === "ja" ? (d.badge_ja || "") : (d.badge_en || "")).trim();
+  if (b) {
+    if (!txt || st === "idle_relax" || st === "idle_wander") { b.hidden = true; b.textContent = ""; }
+    else { b.hidden = false; b.textContent = txt; b.className = st === "eureka" ? "badge warn" : "badge ok"; }
+  }
+  if (typeof d.emotion_hint === "string" && d.emotion_hint) setEmotion(d.emotion_hint);
+  const gm = String(d.gaze_mode || "");
+  if (gm === "scan_horizontal") setGaze([0.35, -0.05]);
+  else if (gm === "think_up_diagonal") setGaze([0.42, -0.4]);
+  else if (gm === "perk_center" || gm === "user_lock") setGaze([0, -0.05]);
+  else if (gm === "wander_side") setGaze([-0.35, 0.08]);
+  else if (gm === "down_calm") setGaze([0, 0.35]);
+  if (embTimer) { clearTimeout(embTimer); embTimer = null; }
+  const ttl = Number(d.ttl_sec) || 0;
+  if (ttl > 0 && st !== "idle_relax") {
+    embTimer = setTimeout(() => { if (b) { b.hidden = true; b.textContent = ""; } }, ttl * 1000);
+  }
+}
 let murmurTimer = null;
 let lastMurmurId = "";
 function showMurmurBubble(d) {

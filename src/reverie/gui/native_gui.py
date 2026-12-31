@@ -384,7 +384,10 @@ class ReverieNativePartnerApp:
         self._mesh_hub_online = False
         self._study_row_targets: dict[str, str] = {}
         self._latest_murmur: dict[str, Any] | None = None
+        self._embodied_state: dict[str, Any] = {"state": "idle_relax", "badge_ja": "", "badge_en": ""}
+        self._commitments_cache: list[dict[str, Any]] = []
         self._taxonomy_summary: dict[str, Any] = {}
+        self._daily_digest_summary: str = ""
         self._avatar_profiles: list[dict[str, Any]] = []
         self._profile_label_to_id: dict[str, str] = {}
         self._profile_id_to_label: dict[str, str] = {}
@@ -677,6 +680,17 @@ class ReverieNativePartnerApp:
             relief="flat",
         )
         self.lbl_status_pill.pack(side="left")
+        self.lbl_embodied_badge = tk.Label(
+            pill_row,
+            text="",
+            bg="#1E293B",
+            fg=PALETTE["sky"],
+            font=(self._font_family, 9, "bold"),
+            padx=9,
+            pady=2,
+            relief="flat",
+        )
+        self.lbl_embodied_badge.pack(side="left", padx=(8, 0))
 
         right_h = ttk.Frame(header, style="Header.TFrame")
         right_h.pack(side="right", anchor="center")
@@ -806,8 +820,19 @@ class ReverieNativePartnerApp:
         )
         self.rb_murmur_study.pack(side="left")
 
-        self.lbl_presence_info = ttk.Label(c_pres, text="", style="CardMuted.TLabel")
-        self.lbl_presence_info.pack(anchor="w", pady=(2, 0))
+        row_p_info = ttk.Frame(c_pres, style="Card.TFrame")
+        row_p_info.pack(fill="x", pady=(2, 0))
+        self.lbl_presence_info = ttk.Label(row_p_info, text="", style="CardMuted.TLabel")
+        self.lbl_presence_info.pack(side="left", anchor="w")
+        self.var_web_research = tk.BooleanVar(value=True)
+        self.chk_web_research = ttk.Checkbutton(
+            row_p_info,
+            text="",
+            variable=self.var_web_research,
+            style="Card.TCheckbutton",
+            command=self._on_web_research_toggle,
+        )
+        self.chk_web_research.pack(side="right")
 
         # Live Text-Only Murmur & Activity Confirmation Card
         c_mrm = self._make_card(self.tab_partner)
@@ -1055,6 +1080,10 @@ class ReverieNativePartnerApp:
         self.ent_chat = ttk.Entry(row_in, textvariable=self.var_chat_input, style="Dark.TEntry")
         self.ent_chat.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.ent_chat.bind("<Return>", lambda _e: self._on_send_chat())
+        self.btn_daily_digest = ttk.Button(
+            row_in, text="", style="Dark.TButton", command=self._on_daily_digest
+        )
+        self.btn_daily_digest.pack(side="right", padx=(6, 0))
         self.btn_send_chat = ttk.Button(row_in, text="", style="Accent.TButton", command=self._on_send_chat)
         self.btn_send_chat.pack(side="right")
 
@@ -1082,7 +1111,7 @@ class ReverieNativePartnerApp:
         self.btn_jobs_refresh.pack(side="left")
 
         self.tree_jobs = ttk.Treeview(
-            c_jobs, columns=("id", "kind", "state", "summary"), show="headings", height=5, style="Dark.Treeview"
+            c_jobs, columns=("id", "kind", "state", "summary"), show="headings", height=4, style="Dark.Treeview"
         )
         self.tree_jobs.column("id", width=110, anchor="w")
         self.tree_jobs.column("kind", width=115, anchor="w")
@@ -1090,13 +1119,40 @@ class ReverieNativePartnerApp:
         self.tree_jobs.column("summary", width=480, anchor="w")
         self.tree_jobs.pack(fill="x")
 
+        # Secretary Commitments & Reminders Card (v0.10.0)
+        c_cmt = self._make_card(self.tab_jobs)
+        self.lbl_sec_commitments = ttk.Label(c_cmt, text="", style="Section.TLabel")
+        self.lbl_sec_commitments.pack(anchor="w")
+
+        row_cmt = ttk.Frame(c_cmt, style="Card.TFrame")
+        row_cmt.pack(fill="x", pady=(4, 4))
+        self.lbl_cmt_input = ttk.Label(row_cmt, text="", style="Card.TLabel")
+        self.lbl_cmt_input.pack(side="left", padx=(0, 6))
+        self.var_cmt_title = tk.StringVar(value="")
+        self.ent_cmt_title = ttk.Entry(row_cmt, textvariable=self.var_cmt_title, style="Dark.TEntry")
+        self.ent_cmt_title.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.ent_cmt_title.bind("<Return>", lambda _e: self._on_add_commitment())
+        self.btn_cmt_add = ttk.Button(row_cmt, text="", style="Accent.TButton", command=self._on_add_commitment)
+        self.btn_cmt_add.pack(side="left", padx=(0, 6))
+        self.btn_cmt_complete = ttk.Button(row_cmt, text="", style="Dark.TButton", command=self._on_complete_commitment)
+        self.btn_cmt_complete.pack(side="left")
+
+        self.tree_commitments = ttk.Treeview(
+            c_cmt, columns=("id", "title", "when", "priority"), show="headings", height=3, style="Dark.Treeview"
+        )
+        self.tree_commitments.column("id", width=105, anchor="w")
+        self.tree_commitments.column("title", width=460, anchor="w")
+        self.tree_commitments.column("when", width=125, anchor="center")
+        self.tree_commitments.column("priority", width=85, anchor="center")
+        self.tree_commitments.pack(fill="x")
+
         # Proposals & Approved Actions Card
         c_act = self._make_card(self.tab_jobs)
         self.lbl_sec_agency = ttk.Label(c_act, text="", style="Section.TLabel")
         self.lbl_sec_agency.pack(anchor="w")
 
         self.tree_actions = ttk.Treeview(
-            c_act, columns=("id", "kind", "status", "summary"), show="headings", height=5, style="Dark.Treeview"
+            c_act, columns=("id", "kind", "status", "summary"), show="headings", height=4, style="Dark.Treeview"
         )
         self.tree_actions.column("id", width=110, anchor="w")
         self.tree_actions.column("kind", width=155, anchor="w")
@@ -1216,6 +1272,8 @@ class ReverieNativePartnerApp:
         self.lbl_scan_summary.pack(anchor="w", pady=(3, 0))
         self.lbl_taxonomy_breakdown = ttk.Label(c_study, text="", style="CardMuted.TLabel")
         self.lbl_taxonomy_breakdown.pack(anchor="w", pady=(2, 0))
+        self.lbl_daily_digest_summary = ttk.Label(c_study, text="", style="CardMuted.TLabel")
+        self.lbl_daily_digest_summary.pack(anchor="w", pady=(1, 0))
 
         # Lower Sub-Notebook: Preferences | Managed .aimod Vault | Glossary
         self.mem_sub_nb = ttk.Notebook(self.tab_memory, style="Dark.TNotebook")
@@ -1248,6 +1306,10 @@ class ReverieNativePartnerApp:
             row_pb, text="", style="Danger.TButton", command=self._on_forget_preference
         )
         self.btn_forget_pref.pack(side="left", padx=(0, 8))
+        self.btn_forget_activity_24h = ttk.Button(
+            row_pb, text="", style="Danger.TButton", command=self._on_forget_activity_24h
+        )
+        self.btn_forget_activity_24h.pack(side="left", padx=(0, 8))
         self.btn_prefs_refresh = ttk.Button(
             row_pb, text="", style="Dark.TButton", command=self._refresh_memory_and_glossary
         )
@@ -1493,6 +1555,7 @@ class ReverieNativePartnerApp:
             (self.chk_overlay_hover_fade, "chk_overlay_hover_fade"),
             (self.lbl_sec_chat, "sec_quick_chat"),
             (self.btn_send_chat, "btn_send"),
+            (self.btn_daily_digest, "btn_daily_digest"),
             # Tab 2
             (self.lbl_sec_jobs, "sec_jobs"),
             (self.lbl_job_query, "lbl_job_query"),
@@ -1500,6 +1563,11 @@ class ReverieNativePartnerApp:
             (self.btn_job_cancel, "btn_job_cancel"),
             (self.btn_jobs_refresh, "btn_refresh"),
             (self.lbl_sec_agency, "sec_agency"),
+            (self.chk_web_research, "chk_web_research"),
+            (self.lbl_sec_commitments, "sec_commitments"),
+            (self.lbl_cmt_input, "lbl_cmt_input"),
+            (self.btn_cmt_add, "btn_cmt_add"),
+            (self.btn_cmt_complete, "btn_cmt_complete"),
             (self.btn_act_approve, "btn_act_approve"),
             (self.btn_act_rollback, "btn_act_rollback"),
             (self.lbl_sec_log_watcher, "sec_log_watcher"),
@@ -1528,6 +1596,7 @@ class ReverieNativePartnerApp:
             (self.btn_scan_now, "btn_scan_now"),
             (self.lbl_sec_preferences, "sec_preferences"),
             (self.btn_forget_pref, "btn_forget_pref"),
+            (self.btn_forget_activity_24h, "btn_forget_activity_24h"),
             (self.btn_prefs_refresh, "btn_refresh"),
             # Tab 4
             (self.lbl_sec_mesh, "sec_mesh"),
@@ -1555,6 +1624,10 @@ class ReverieNativePartnerApp:
             (self.tree_jobs, "kind", "col_job_kind"),
             (self.tree_jobs, "state", "col_job_state"),
             (self.tree_jobs, "summary", "col_job_summary"),
+            (self.tree_commitments, "id", "col_cmt_id"),
+            (self.tree_commitments, "title", "col_cmt_title"),
+            (self.tree_commitments, "when", "col_cmt_when"),
+            (self.tree_commitments, "priority", "col_cmt_priority"),
             (self.tree_actions, "id", "col_act_id"),
             (self.tree_actions, "kind", "col_act_kind"),
             (self.tree_actions, "status", "col_act_status"),
@@ -1587,12 +1660,14 @@ class ReverieNativePartnerApp:
             tk_call(sub_w, "tab", idx, "-text", title)
 
         self._render_latest_murmur()
+        self._render_embodied_badge()
         self._sync_render_mode_choices()
         self._render_overlay_badge()
         if not self.txt_chat.get("1.0", "end").strip():
             self._append_chat_line(t("chat_welcome", lang))
         self._render_scan_summary()
         self._render_taxonomy_breakdown()
+        self._render_daily_digest_summary()
         if not self._last_status:
             self._render_disk_floor()
         self._render_mesh_hub_badge()
@@ -1676,6 +1751,10 @@ class ReverieNativePartnerApp:
                                     self._ui_queue.put(("refresh_avatar_catalog", None))
                                 elif nm == "overlay_state_updated":
                                     self._ui_queue.put(("overlay_state", parsed))
+                                elif nm == "embodied_state":
+                                    self._ui_queue.put(("embodied_state", parsed))
+                                elif nm in ("commitment_updated", "commitment_reminder"):
+                                    self._ui_queue.put(("refresh_commitments", None))
                             ev_name = "message"
                             data_lines = []
                         elif line.startswith("event:"):
@@ -1725,6 +1804,12 @@ class ReverieNativePartnerApp:
                 elif kind == "overlay_state":
                     if isinstance(payload, dict):
                         self._apply_overlay_state(payload)
+                elif kind == "embodied_state":
+                    if isinstance(payload, dict):
+                        self._embodied_state = dict(payload)
+                        self._render_embodied_badge()
+                elif kind == "refresh_commitments":
+                    self._refresh_commitments()
                 elif kind == "callback":
                     fn, res, err = payload
                     try:
@@ -1875,8 +1960,15 @@ class ReverieNativePartnerApp:
                 "murmur_observer",
             ):
                 self.var_presence.set(pm)
+            if "web_research_enabled" in policy:
+                self.var_web_research.set(bool(policy.get("web_research_enabled", True)))
         finally:
             self._updating_vars = False
+
+        emb = data.get("embodied_state")
+        if isinstance(emb, dict):
+            self._embodied_state = dict(emb)
+        self._render_embodied_badge()
 
         self.lbl_presence_info.configure(
             text=t(
@@ -2087,6 +2179,75 @@ class ReverieNativePartnerApp:
         ).pack(side="right", padx=(0, 8))
         ent.bind("<Return>", lambda _ev: _submit())
 
+    def _render_embodied_badge(self) -> None:
+        es = self._embodied_state if isinstance(self._embodied_state, dict) else {}
+        st = str(es.get("state") or "idle_relax").strip().lower()
+        key = f"embodied_{st}"
+        lbl = t(key, self.lang)
+        if lbl == key:
+            lbl = str(es.get("badge_ja" if self.lang == "ja" else "badge_en") or t("embodied_idle_relax", self.lang))
+        bg_fg = {
+            "searching": ("#122B40", PALETTE["sky"]),
+            "thinking": ("#271B42", "#C4B5FD"),
+            "eureka": ("#3B2A0C", PALETTE["amber"]),
+            "speaking": ("#123225", PALETTE["emerald"]),
+            "listening": ("#1A2E44", PALETTE["sky"]),
+            "consolidating": ("#2B233D", "#DDD6FE"),
+        }.get(st, ("#1E293B", PALETTE["muted"]))
+        self.lbl_embodied_badge.configure(text=lbl, bg=bg_fg[0], fg=bg_fg[1])
+
+    def _on_web_research_toggle(self) -> None:
+        if self._updating_vars:
+            return
+        enabled = bool(self.var_web_research.get())
+        self._run_async(
+            lambda: self.http.request_json("/v1/policy", method="POST", payload={"web_research_enabled": enabled}),
+            lambda res, err: self._set_feedback(self.lbl_partner_feedback, res, err),
+        )
+
+    def _format_research_context_badge(self, res_ctx: Any) -> str:
+        if not isinstance(res_ctx, dict) or not res_ctx.get("used"):
+            return ""
+        sources = res_ctx.get("sources")
+        if not isinstance(sources, list) or not sources:
+            return ""
+        u_cnt = sum(1 for s in sources if isinstance(s, dict) and s.get("kind") in ("url", "x_post"))
+        w_cnt = sum(1 for s in sources if isinstance(s, dict) and s.get("kind") == "web")
+        l_cnt = len(sources) - u_cnt - w_cnt
+        parts: list[str] = []
+        if self.lang == "ja":
+            if u_cnt:
+                parts.append(f"URL {u_cnt}件")
+            if w_cnt:
+                parts.append(f"Web {w_cnt}件")
+            if l_cnt:
+                parts.append(f"記憶 {l_cnt}件")
+        else:
+            if u_cnt:
+                parts.append(f"{u_cnt} URL")
+            if w_cnt:
+                parts.append(f"{w_cnt} Web")
+            if l_cnt:
+                parts.append(f"{l_cnt} Local")
+        if not parts:
+            return ""
+        return t("chat_research_badge", self.lang, summary=" / ".join(parts))
+
+    def _format_memory_context_badge(self, mem_ctx: Any) -> str:
+        if not isinstance(mem_ctx, dict):
+            return ""
+        hit_cnt = int(_as_float(mem_ctx.get("recalled_hit_count"), 0.0) or 0)
+        shards = mem_ctx.get("recalled_shards")
+        shard_cnt = len(shards) if isinstance(shards, list) and shards else hit_cnt
+        used_act = bool(mem_ctx.get("used_activity_digest"))
+        if shard_cnt > 0 and used_act:
+            return t("chat_mem_badge_both", self.lang, shards=shard_cnt)
+        if shard_cnt > 0:
+            return t("chat_mem_badge_shards", self.lang, shards=shard_cnt)
+        if used_act:
+            return t("chat_mem_badge_activity", self.lang)
+        return ""
+
     def _on_send_chat(self) -> None:
         text = self.var_chat_input.get().strip()
         if not text:
@@ -2102,14 +2263,46 @@ class ReverieNativePartnerApp:
                 return
             _code, body = res
             reply = str(body.get("reply") or body.get("message") or "(no reply)")
-            self._append_chat_line(f"Reverie: {reply}")
-            self.lbl_partner_feedback.configure(text=t("msg_action_ok", self.lang))
+            mem_badge = self._format_memory_context_badge(body.get("memory_context"))
+            res_badge = self._format_research_context_badge(body.get("research_context"))
+            badge = " ".join(b for b in (mem_badge, res_badge) if b)
+            self._append_chat_line(f"Reverie: {reply}" + (f"  {badge}" if badge else ""))
+            self.lbl_partner_feedback.configure(text=badge or t("msg_action_ok", self.lang))
+            if body.get("route") == "commitment":
+                self._refresh_commitments()
 
         self._run_async(
             lambda: self.http.request_json(
                 "/v1/chat",
                 method="POST",
                 payload={"text": text, "demo_lip_sync": True},
+                timeout_sec=30.0,
+            ),
+            _done,
+        )
+
+    def _on_daily_digest(self) -> None:
+        self.lbl_partner_feedback.configure(text=t("chat_digest_loading", self.lang))
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                self.lbl_partner_feedback.configure(text=t("msg_offline_err", self.lang))
+                return
+            _code, body = res
+            reply = str(body.get("reply") or (body.get("digest") or {}).get("narrative_summary") or "(no digest)")
+            badge = self._format_memory_context_badge(body.get("memory_context"))
+            self._append_chat_line(f"Reverie ({t('btn_daily_digest', self.lang)}): {reply}")
+            self.lbl_partner_feedback.configure(text=badge or t("msg_action_ok", self.lang))
+            digest = body.get("digest")
+            if isinstance(digest, dict) and digest.get("narrative_summary"):
+                self._daily_digest_summary = str(digest["narrative_summary"])
+                self._render_daily_digest_summary()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/memory/daily_digest",
+                method="POST",
+                payload={"hours": 24, "narrate": True, "crystallize": False, "lang": self.lang},
                 timeout_sec=30.0,
             ),
             _done,
@@ -2517,7 +2710,73 @@ class ReverieNativePartnerApp:
             _done,
         )
 
+    def _refresh_commitments(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res or res[0] != 200 or not isinstance(res[1], dict):
+                return
+            items = res[1].get("commitments")
+            if not isinstance(items, list):
+                return
+            self._commitments_cache = [dict(x) for x in items if isinstance(x, dict)]
+            for iid in self.tree_commitments.get_children():
+                self.tree_commitments.delete(iid)
+            for c in self._commitments_cache[:20]:
+                cid = str(c.get("commitment_id") or "")
+                title = str(c.get("title") or "")
+                rem = c.get("remind_at")
+                if isinstance(rem, (int, float)) and rem > 0:
+                    when = time.strftime("%m/%d %H:%M", time.localtime(float(rem)))
+                else:
+                    when = t("cmt_when_pause", self.lang)
+                prio = str(c.get("priority") or "normal")
+                self.tree_commitments.insert("", "end", iid=cid or None, values=(cid, title, when, prio))
+
+        self._run_async(lambda: self.http.request_json("/v1/commitments?status=open&limit=20"), _done)
+
+    def _on_add_commitment(self) -> None:
+        title = self.var_cmt_title.get().strip()
+        if not title:
+            self.lbl_jobs_feedback.configure(text=t("msg_enter_text", self.lang))
+            return
+        self.var_cmt_title.set("")
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_jobs_feedback, res, err)
+            if err is None:
+                self._refresh_commitments()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/commitments",
+                method="POST",
+                payload={"title": title, "source": "gui"},
+            ),
+            _done,
+        )
+
+    def _on_complete_commitment(self) -> None:
+        sel = self.tree_commitments.selection()
+        if not sel:
+            self.lbl_jobs_feedback.configure(text=t("msg_select_item", self.lang))
+            return
+        cid = str(sel[0])
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_jobs_feedback, res, err)
+            if err is None:
+                self._refresh_commitments()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/commitments/update",
+                method="POST",
+                payload={"commitment_id": cid, "action": "complete"},
+            ),
+            _done,
+        )
+
     def _refresh_jobs_and_agency(self) -> None:
+        self._refresh_commitments()
         def _done_jobs(res: Any, err: Exception | None) -> None:
             if err is not None or not res:
                 return
@@ -2852,10 +3111,23 @@ class ReverieNativePartnerApp:
                     ),
                 )
 
+        def _done_digest(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                return
+            code, data = res
+            if code != 200 or not isinstance(data, dict):
+                return
+            self._daily_digest_summary = str(data.get("narrative_summary") or "")
+            self._render_daily_digest_summary()
+
         self._run_async(lambda: self.http.request_json("/v1/mods/managed"), _done_mods)
         self._run_async(lambda: self.http.request_json("/v1/sensory/glossary"), _done_gl)
         self._run_async(lambda: self.http.request_json("/v1/self_study/status"), _done_study)
         self._run_async(lambda: self.http.request_json("/v1/memory/preferences"), _done_prefs)
+        self._run_async(
+            lambda: self.http.request_json(f"/v1/memory/daily_digest?hours=24&lang={self.lang}"),
+            _done_digest,
+        )
 
     def _limits_entry_focused(self) -> bool:
         try:
@@ -2887,6 +3159,16 @@ class ReverieNativePartnerApp:
             parts.append(f"{short_labels.get(str(g_key), str(g_key))}: {int(cnt)}")
         self.lbl_taxonomy_breakdown.configure(
             text=t("lbl_taxonomy_summary", self.lang, summary=" · ".join(parts))
+        )
+
+    def _render_daily_digest_summary(self) -> None:
+        raw = " ".join(str(self._daily_digest_summary or "").split())
+        if not raw:
+            self.lbl_daily_digest_summary.configure(text=t("lbl_daily_digest_empty", self.lang))
+            return
+        compact = (raw[:115].rstrip() + "…") if len(raw) > 116 else raw
+        self.lbl_daily_digest_summary.configure(
+            text=t("lbl_daily_digest_line", self.lang, summary=compact)
         )
 
     def _render_disk_floor(self, tele: dict[str, Any] | None = None) -> None:
@@ -3158,6 +3440,26 @@ class ReverieNativePartnerApp:
 
         self._run_async(
             lambda: self.http.request_json("/v1/memory/preferences/forget", method="POST", payload={"pref_key": key}),
+            _done,
+        )
+
+    def _on_forget_activity_24h(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is None and res and isinstance(res[1], dict) and res[0] == 200:
+                cnt = int(_as_float(res[1].get("total_deleted"), 0.0) or 0)
+                self.lbl_memory_feedback.configure(
+                    text=t("msg_activity_forgotten", self.lang, count=cnt)
+                )
+            else:
+                self._set_feedback(self.lbl_memory_feedback, res, err)
+            self._refresh_memory_and_glossary()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/memory/forget_activity",
+                method="POST",
+                payload={"hours": 24, "include_chat_turns": False},
+            ),
             _done,
         )
 
@@ -3449,10 +3751,24 @@ def run_headless_self_check() -> dict[str, Any]:
                     200,
                     {
                         "status": "ok",
-                        "version": "0.8.0",
+                        "version": "0.10.0",
                         "focus_state": "MICRO_PAUSE",
                         "active_project": "demo-project",
-                        "policy": {"presence_mode": "adaptive_learned", "observation_mode": "metadata_only"},
+                        "policy": {
+                            "presence_mode": "adaptive_learned",
+                            "observation_mode": "metadata_only",
+                            "web_research_enabled": True,
+                        },
+                        "embodied_state": {
+                            "state": "idle_relax",
+                            "emotion_hint": "neutral",
+                            "gaze_mode": "natural_idle",
+                            "badge_ja": "",
+                            "badge_en": "",
+                            "detail": "",
+                            "ttl_sec": 0.0,
+                            "seq": 1,
+                        },
                         "ui_prefs": {
                             "lang": state["lang"],
                             "tts_voice_enabled": True,

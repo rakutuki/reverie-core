@@ -775,6 +775,8 @@ class DualBrainCoordinator:
         event_bus: Any,
         action_runner: Any = None,
         remote_worker_fn: Callable[[dict[str, Any]], Any] | None = None,
+        research_engine: Any = None,
+        embodied_state: Any = None,
         min_turn_gap_sec: float | None = None,
         p2_retry_backoff_sec: float = 0.35,
         max_p2_retries: int = 4,
@@ -788,6 +790,8 @@ class DualBrainCoordinator:
         self.event_bus = event_bus
         self.action_runner = action_runner
         self.remote_worker_fn = remote_worker_fn
+        self.research_engine = research_engine
+        self.embodied_state = embodied_state
         self.p2_retry_backoff_sec = max(0.0, min(5.0, float(p2_retry_backoff_sec)))
         self.max_p2_retries = max(0, int(max_p2_retries))
         self.play_audio = bool(play_audio)
@@ -966,35 +970,58 @@ class DualBrainCoordinator:
                 continue
         return hits
 
-    def _local_summary(self, job: dict[str, Any], episodes: list[str], notes: list[str], note: str = "") -> str:
+    def _local_summary(
+        self,
+        job: dict[str, Any],
+        episodes: list[str],
+        notes: list[str],
+        note: str = "",
+        evidence_bundle: Any = None,
+    ) -> str:
         label = _KIND_LABEL_JA.get(job.get("job_kind", ""), "詳細調査")
         lines = [f"【{label}】{job.get('brief_topic', '')}"]
         if note:
             lines.append(f"- 実行メモ: {note}")
+        ev_items = list(getattr(evidence_bundle, "items", None) or [])
+        if ev_items:
+            ev_mode = str(getattr(evidence_bundle, "mode", "local_only"))
+            lines.append(f"- 横断リサーチ根拠（{ev_mode}）: {len(ev_items)}件")
+            for it in ev_items[:8]:
+                lines.append(f"  ・[{it.id}][{it.kind}] {it.title}: {_clip(it.snippet, 120)}")
         lines.append(f"- 関連エピソード: {len(episodes)}件")
         lines.extend(f"  ・{e}" for e in episodes[:6])
-        lines.append(f"- ワークスペースメモ該当: {len(notes)}件")
+        lines.append(f"- ワークスペース該当: {len(notes)}件")
         lines.extend(f"  ・{n}" for n in notes[:6])
-        if not episodes and not notes:
+        if not episodes and not notes and not ev_items:
             lines.append("- 所見: ローカルの記録からは直接の手がかりが見つかりませんでした。対象を絞って再調査を推奨します。")
         else:
-            lines.append("- 所見: 上記の記録を起点に確認するのが近道です。詳細は調査ノートとして保存できます。")
+            lines.append("- 所見: 上記の根拠を起点に確認するのが近道です。詳細は調査ノートとして保存できます。")
         return "\n".join(lines)
 
     # --- Tier 実行 -------------------------------------------------------
-    def _run_tier1(self, job: dict[str, Any]) -> str:
+    def _run_tier1(self, job: dict[str, Any], evidence_block: str = "", sources: list[dict[str, Any]] | None = None) -> str:
         query = scrub_sensitive_text(job.get("query", ""))
+        clean_evidence = _clip(scrub_sensitive_text(evidence_block), 2800) if evidence_block else ""
+        user_content = f"{query}\n\n[収集済み根拠]\n{clean_evidence}" if clean_evidence else query
         payload = {
             "job_id": job["job_id"],
             "job_kind": job.get("job_kind"),
             "brief_topic": job.get("brief_topic", ""),
             "active_project": scrub_sensitive_text(str(job.get("active_project") or "")) or None,
             "query": query,
+            "evidence_block": clean_evidence,
+            "sources": list(sources or []),
             "messages": [
-                {"role": "system", "content": "あなたは裏ワーカーです。調査依頼を日本語で簡潔に要約し、次の一手を示してください。"},
-                {"role": "user", "content": query},
+                {
+                    "role": "system",
+                    "content": (
+                        "あなたは裏ワーカーです。提示された収集済み根拠（[S1]等）を優先的に参照し、"
+                        "調査依頼を日本語で簡潔かつ正確に要約して次の一手を示してください。"
+                    ),
+                },
+                {"role": "user", "content": user_content},
             ],
-            "max_tokens": 400,
+            "max_tokens": 700,
         }
         if self.remote_worker_fn is not None:
             return _extract_text(self.remote_worker_fn(payload))
@@ -1130,29 +1157,57 @@ class DualBrainCoordinator:
                 return
 
             self._progress(job_id, "gathering_context", 30)
+            if self.embodied_state is not None:
+                try:
+                    self.embodied_state.set_state("searching", detail="dual_brain_gather")
+                except Exception:
+                    pass
             job = self.registry.get_job(job_id)
             if job is None or cancel_event.is_set():
                 return
             query = job["query"]
+            evidence_bundle: Any = None
+            evidence_block = ""
+            evidence_sources: list[dict[str, Any]] = []
+            if self.research_engine is not None:
+                try:
+                    evidence_bundle = self.research_engine.research(
+                        query,
+                        allow_web=None,
+                        active_project=job.get("active_project"),
+                        max_block_chars=2800,
+                        cancel_event=cancel_event,
+                    )
+                    evidence_block = str(getattr(evidence_bundle, "evidence_block", "") or "")
+                    evidence_sources = list(evidence_bundle.to_context_dict().get("sources") or [])
+                except Exception:
+                    evidence_bundle = None
             episodes = self._gather_episodes(query)
-            notes = self._scan_workspace(self._query_tokens(query), cancel_event) if tier != "deep_cortex_remote" else []
+            notes = self._scan_workspace(self._query_tokens(query), cancel_event) if (evidence_bundle is None and tier != "deep_cortex_remote") else []
             if cancel_event.is_set():
                 return
 
             self._progress(job_id, "analyzing", 60)
+            if self.embodied_state is not None:
+                try:
+                    self.embodied_state.set_state("thinking", detail="dual_brain_analyze", force=True)
+                except Exception:
+                    pass
             text: str | None = None
             note = ""
             if tier == "deep_cortex_remote":
                 try:
-                    text = self._run_tier1(job) or None
+                    text = self._run_tier1(job, evidence_block=evidence_block, sources=evidence_sources) or None
                 except Exception:
                     text = None
                 if text is None:
                     note = "リモートワーカー不達のためローカル要約へ縮退"
                     episodes = episodes or self._gather_episodes(query)
-                    notes = self._scan_workspace(self._query_tokens(query), cancel_event)
+                    if not evidence_block:
+                        notes = self._scan_workspace(self._query_tokens(query), cancel_event)
             elif tier == "npu_p2_slice":
-                text = self._run_tier3(job, episodes + notes, cancel_event)
+                p2_ctx = ([evidence_block] if evidence_block else []) + episodes + notes
+                text = self._run_tier3(job, p2_ctx, cancel_event)
                 if cancel_event.is_set():
                     return
                 if text is None:
@@ -1165,8 +1220,20 @@ class DualBrainCoordinator:
                 label = _KIND_LABEL_JA.get(job["job_kind"], "詳細調査")
                 summary = f"【{label}】{job['brief_topic']}\n{text}"
             else:
-                summary = self._local_summary(job, episodes, notes, note)
+                summary = self._local_summary(job, episodes, notes, note, evidence_bundle=evidence_bundle)
             summary = _clip(scrub_sensitive_text(summary), _MAX_SUMMARY_CHARS)
+
+            if self.research_engine is not None:
+                try:
+                    self.research_engine.record_result(
+                        query=query,
+                        summary=summary,
+                        mode=str(getattr(evidence_bundle, "mode", "local_only") if evidence_bundle is not None else "local_only"),
+                        sources=evidence_sources,
+                        job_id=job_id,
+                    )
+                except Exception:
+                    pass
 
             recommended = self._propose_note(job, summary)
             if cancel_event.is_set():
@@ -1182,6 +1249,11 @@ class DualBrainCoordinator:
             )
             if done is None or done["state"] == "cancelled" or cancel_event.is_set():
                 return
+            if self.embodied_state is not None:
+                try:
+                    self.embodied_state.set_state("eureka", detail="dual_brain_done", force=True)
+                except Exception:
+                    pass
             self._publish(
                 "job_progress",
                 {
@@ -1199,6 +1271,13 @@ class DualBrainCoordinator:
             self.registry.update_job_safe_fail(job_id, exc)
             if not cancel_event.is_set():
                 self._publish("job_failed", {"job_id": job_id, "error": scrub_sensitive_text(str(exc))[:300]})
+        finally:
+            if self.embodied_state is not None:
+                try:
+                    self.embodied_state.clear_state(expected_state="searching")
+                    self.embodied_state.clear_state(expected_state="thinking")
+                except Exception:
+                    pass
 
     def _propose_note(self, job: dict[str, Any], summary: str) -> dict[str, Any] | None:
         if self.action_runner is None:

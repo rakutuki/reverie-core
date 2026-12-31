@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import json
 import re
 import sqlite3
@@ -10,7 +11,29 @@ import time
 from pathlib import Path
 from typing import Any
 
+from reverie.senses.privacy_filter import scrub_sensitive_text
+
 _DEBOUNCE_SEC = 120.0
+_COMMITMENT_VALID_STATUSES = frozenset({"open", "done", "snoozed", "cancelled"})
+_COMMITMENT_VALID_PRIORITIES = frozenset({"high", "normal", "low"})
+_COMMITMENT_VALID_TRIGGERS = frozenset({"time_due", "micro_pause", "morning_digest", "manual_only", "any_pause"})
+
+
+def _scrub_commitment_text(text: str, max_len: int = 500) -> str:
+    raw = str(text or "")
+    if not raw:
+        return ""
+    out = scrub_sensitive_text(raw)
+    try:
+        user = (getpass.getuser() or "").strip()
+    except Exception:
+        user = ""
+    if len(user) >= 3:
+        out = re.sub(re.escape(user), "<USER>", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s+", " ", out).strip()
+    if max_len > 0 and len(out) > max_len:
+        out = out[: max_len - 1].rstrip() + "…"
+    return out
 _FTS_TOKEN_RE = re.compile(r"[^\w]+", re.UNICODE)
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
@@ -90,6 +113,9 @@ class EpisodesDB:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._corpus_write_gen: int = 0
+        self._corpus_overall_cache: tuple[int, dict[str, Any]] | None = None
+        self._corpus_growth_cache: dict[tuple[int, float], tuple[float, dict[str, Any]]] = {}
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -246,6 +272,27 @@ class EpisodesDB:
                     pinned INTEGER NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS secretary_commitments (
+                    commitment_id    TEXT PRIMARY KEY,
+                    title            TEXT NOT NULL,
+                    detail           TEXT NOT NULL DEFAULT '',
+                    status           TEXT NOT NULL DEFAULT 'open',
+                    priority         TEXT NOT NULL DEFAULT 'normal',
+                    due_at           REAL,
+                    remind_at        REAL,
+                    trigger_mode     TEXT NOT NULL DEFAULT 'any_pause',
+                    project_tag      TEXT NOT NULL DEFAULT '',
+                    source           TEXT NOT NULL DEFAULT 'chat',
+                    remind_count     INTEGER NOT NULL DEFAULT 0,
+                    last_reminded_at REAL NOT NULL DEFAULT 0.0,
+                    created_at       REAL NOT NULL,
+                    updated_at       REAL NOT NULL,
+                    completed_at     REAL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_commitments_status_remind
+                    ON secretary_commitments(status, remind_at, created_at DESC);
                 """
             )
             cols = {
@@ -275,6 +322,30 @@ class EpisodesDB:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_corpus_shard_group "
                 "ON corpus_file_index(root_slug, genre, project_tag, shard_index)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_corpus_ingested_at "
+                "ON corpus_file_index(ingested_at DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_corpus_growth_cover "
+                "ON corpus_file_index(ingested_at DESC, genre, project_tag, mod_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_corpus_mod_genre "
+                "ON corpus_file_index(mod_id, genre)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_episodes_updated_at "
+                "ON episodes(updated_at DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_episodes_digest_cover "
+                "ON episodes(updated_at DESC, app_exe, active_project, focus_state, duration_sec)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_turns_created_at "
+                "ON chat_turns(created_at DESC)"
             )
             # Backfill genre / project_tag on legacy unsharded pre-v0.6.0 rows & sync corpus_fts
             legacy_rows = self._conn.execute(
@@ -889,6 +960,9 @@ class EpisodesDB:
                 (str(path_key), str(root_slug), g, pt, str(rel_path), toks),
             )
             self._conn.commit()
+            self._corpus_write_gen += 1
+            self._corpus_overall_cache = None
+            self._corpus_growth_cache.clear()
 
     def get_corpus_file(self, path_key: str) -> dict[str, Any] | None:
         """path_key に対応するコーパスインデックス行を返す（無ければ None）。"""
@@ -951,6 +1025,9 @@ class EpisodesDB:
                 (str(root_slug),),
             )
             self._conn.commit()
+            self._corpus_write_gen += 1
+            self._corpus_overall_cache = None
+            self._corpus_growth_cache.clear()
             return int(cur.rowcount)
 
     def delete_corpus_by_root(self, root_slug: str) -> int:
@@ -1139,29 +1216,42 @@ class EpisodesDB:
         fts_q = _safe_corpus_fts_query(query_text)
         if not fts_q:
             return []
-        lim = max(1, min(50, int(limit)))
-        where_clauses = ["corpus_fts MATCH ?"]
-        params: list[Any] = [fts_q]
+        lim = max(1, min(80, int(limit)))
+        # Push filter predicates into the FTS5 inner query when possible so
+        # 20,000+ row tables join only top-K matched rows (< 5 ms).
+        fts_clauses = ["corpus_fts MATCH ?"]
+        fts_params: list[Any] = [fts_q]
+        post_clauses: list[str] = []
+        post_params: list[Any] = []
         if genre is not None and str(genre).strip():
-            where_clauses.append("c.genre = ?")
-            params.append(str(genre).strip())
+            post_clauses.append("c.genre = ?")
+            post_params.append(str(genre).strip())
         if project_tag is not None and str(project_tag).strip():
-            where_clauses.append("c.project_tag = ?")
-            params.append(str(project_tag).strip())
+            post_clauses.append("c.project_tag = ?")
+            post_params.append(str(project_tag).strip())
         if root_slug is not None and str(root_slug).strip():
-            where_clauses.append("c.root_slug = ?")
-            params.append(str(root_slug).strip())
-        params.append(lim)
+            post_clauses.append("c.root_slug = ?")
+            post_params.append(str(root_slug).strip())
+
+        inner_lim = min(400, max(lim * 4, 48)) if post_clauses else lim
+        where_post = f"WHERE {' AND '.join(post_clauses)}" if post_clauses else ""
         sql = f"""
             SELECT c.path_key, c.root_slug, c.rel_path, c.genre, c.project_tag,
-                   c.shard_index, c.mod_id, c.excerpt_summary, c.ingested_at,
-                   bm25(corpus_fts) AS bm25_rank
-            FROM corpus_fts
-            JOIN corpus_file_index c ON c.path_key = corpus_fts.path_key
-            WHERE {' AND '.join(where_clauses)}
-            ORDER BY bm25_rank ASC, c.ingested_at DESC
+                   c.shard_index, c.mod_id, c.excerpt_summary, c.ingested_at, c.mtime_ns,
+                   f.bm25_rank
+            FROM (
+                SELECT path_key, bm25(corpus_fts) AS bm25_rank
+                FROM corpus_fts
+                WHERE {' AND '.join(fts_clauses)}
+                ORDER BY bm25_rank ASC
+                LIMIT ?
+            ) f
+            JOIN corpus_file_index c ON c.path_key = f.path_key
+            {where_post}
+            ORDER BY f.bm25_rank ASC, c.ingested_at DESC
             LIMIT ?
         """
+        params: list[Any] = [*fts_params, inner_lim, *post_params, lim]
         with self._lock:
             try:
                 rows = self._conn.execute(sql, params).fetchall()
@@ -1455,6 +1545,607 @@ class EpisodesDB:
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) AS cnt FROM episodes").fetchone()
             return int(row["cnt"]) if row is not None else 0
+
+    # --- Phase 9: 時間窓集計・直近対話・行動ログ忘却ヘルパー ---
+
+    def get_recent_chat_turns_within(
+        self,
+        *,
+        within_sec: float = 1800.0,
+        limit: int = 12,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """指定秒数以内の直近対話ターンを時系列順で返す。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        cutoff = now - max(1.0, float(within_sec))
+        lim = max(1, min(50, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM chat_turns
+                WHERE created_at >= ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (cutoff, lim),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            item = dict(row)
+            try:
+                item["referenced_mods"] = json.loads(item["referenced_mods"])
+            except Exception:
+                item["referenced_mods"] = []
+            results.append(item)
+        return results
+
+    def count_chat_turns_since(self, cutoff_ts: float) -> int:
+        """指定時刻以降の対話ターン件数を返す。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM chat_turns WHERE created_at >= ?",
+                (float(cutoff_ts),),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def list_episodes_since(
+        self,
+        cutoff_ts: float,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """指定時刻以降に更新されたエピソードの軽量列を新しい順で返す。"""
+        lim = max(1, min(2000, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, updated_at, app_exe, window_title, active_project, focus_state, duration_sec
+                FROM episodes
+                WHERE updated_at >= ?
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (float(cutoff_ts), lim),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_activity_murmurs_since(
+        self,
+        cutoff_ts: float,
+        *,
+        pc_target: str | None = None,
+        exclude_kind: str | None = None,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        """指定時刻以降のアクティビティつぶやきを新しい順で返す。"""
+        lim = max(1, min(1000, int(limit)))
+        clauses = ["created_at >= ?"]
+        params: list[Any] = [float(cutoff_ts)]
+        if pc_target is not None and str(pc_target).strip():
+            clauses.append("LOWER(pc_target) = ?")
+            params.append(str(pc_target).strip().lower())
+        if exclude_kind is not None and str(exclude_kind).strip():
+            clauses.append("kind != ?")
+            params.append(str(exclude_kind).strip())
+        params.append(lim)
+        sql = f"""
+            SELECT * FROM activity_murmur_log
+            WHERE {' AND '.join(clauses)}
+            ORDER BY created_at DESC
+            LIMIT ?
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_recent_active_project_tags(
+        self,
+        *,
+        hours: float = 24.0,
+        limit: int = 8,
+        now_ts: float | None = None,
+    ) -> list[str]:
+        """直近時間窓の episodes / activity_murmur_log からアクティブなプロジェクトタグ候補を返す。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        cutoff = now - max(0.1, float(hours)) * 3600.0
+        lim = max(1, min(20, int(limit)))
+        tags: list[str] = []
+        seen: set[str] = set()
+
+        def _push(raw: str) -> None:
+            norm = re.sub(r"[^a-z0-9_-]+", "_", str(raw or "").strip().lower()).strip("_-")
+            if len(norm) >= 2 and norm not in ("general", "none", "unknown") and norm not in seen:
+                seen.add(norm)
+                tags.append(norm)
+
+        with self._lock:
+            ep_rows = self._conn.execute(
+                """
+                SELECT active_project, SUM(duration_sec) AS total_sec
+                FROM episodes
+                WHERE updated_at >= ? AND active_project IS NOT NULL AND TRIM(active_project) != ''
+                GROUP BY active_project
+                ORDER BY total_sec DESC, MAX(updated_at) DESC
+                LIMIT ?
+                """,
+                (cutoff, lim),
+            ).fetchall()
+            for r in ep_rows:
+                _push(str(r["active_project"]))
+                if len(tags) >= lim:
+                    return tags
+
+            m_rows = self._conn.execute(
+                """
+                SELECT corrected_activity, inferred_activity
+                FROM activity_murmur_log
+                WHERE created_at >= ? AND kind != 'study_progress'
+                ORDER BY created_at DESC
+                LIMIT 24
+                """,
+                (cutoff,),
+            ).fetchall()
+            for r in m_rows:
+                src = str(r["corrected_activity"] or r["inferred_activity"] or "")
+                for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,23}", src):
+                    _push(tok)
+                    if len(tags) >= lim:
+                        return tags
+        return tags[:lim]
+
+    def get_corpus_growth_summary(
+        self,
+        *,
+        hours: float = 24.0,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """指定時間窓の新規・更新学習件数、累計総数、成長ジャンル、代表シャードを Index-Only Scan で高速集計する。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        h_key = round(float(hours), 2)
+        use_cache = now_ts is None
+        cutoff = now - max(0.1, float(hours)) * 3600.0
+        with self._lock:
+            if use_cache:
+                cached = self._corpus_growth_cache.get((self._corpus_write_gen, h_key))
+                if cached is not None and (now - cached[0]) <= 15.0:
+                    return dict(cached[1])
+
+            # 1) Overall totals & genre breakdown (Index-Only Scan on idx_corpus_mod_genre, cached per write gen)
+            if self._corpus_overall_cache is not None and self._corpus_overall_cache[0] == self._corpus_write_gen:
+                overall = self._corpus_overall_cache[1]
+            else:
+                ov_rows = self._conn.execute(
+                    """
+                    SELECT mod_id, genre, COUNT(*) AS cnt
+                    FROM corpus_file_index
+                    GROUP BY mod_id, genre
+                    """
+                ).fetchall()
+                total_files = 0
+                distinct_mods: set[str] = set()
+                overall_genre_map: dict[str, int] = {}
+                for r in ov_rows:
+                    c = int(r["cnt"])
+                    total_files += c
+                    mid = str(r["mod_id"] or "")
+                    if mid:
+                        distinct_mods.add(mid)
+                    g = str(r["genre"] or "general")
+                    overall_genre_map[g] = overall_genre_map.get(g, 0) + c
+                overall = {
+                    "total_indexed_files": total_files,
+                    "total_shards": len(distinct_mods),
+                    "overall_by_genre": [
+                        {"genre": g, "count": cnt}
+                        for g, cnt in sorted(overall_genre_map.items(), key=lambda kv: (-kv[1], kv[0]))[:7]
+                    ],
+                }
+                self._corpus_overall_cache = (self._corpus_write_gen, overall)
+
+            # 2) Window growth (Index-Only Scan on idx_corpus_growth_cover)
+            win_rows = self._conn.execute(
+                """
+                SELECT genre, project_tag, mod_id, COUNT(*) AS cnt
+                FROM corpus_file_index
+                WHERE ingested_at >= ?
+                GROUP BY genre, project_tag, mod_id
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        new_files = 0
+        win_genre_map: dict[str, int] = {}
+        win_proj_map: dict[tuple[str, str], list[Any]] = {}
+        win_shard_map: dict[str, dict[str, Any]] = {}
+        for r in win_rows:
+            c = int(r["cnt"])
+            g = str(r["genre"] or "general")
+            pt = str(r["project_tag"] or "general")
+            mid = str(r["mod_id"] or "")
+            new_files += c
+            win_genre_map[g] = win_genre_map.get(g, 0) + c
+            pkey = (pt, g)
+            if pkey not in win_proj_map:
+                win_proj_map[pkey] = [c, mid]
+            else:
+                win_proj_map[pkey][0] += c
+                if mid > win_proj_map[pkey][1]:
+                    win_proj_map[pkey][1] = mid
+            if mid:
+                win_shard_map[mid] = {"mod_id": mid, "genre": g, "project_tag": pt, "count": c}
+
+        summary = {
+            "window_hours": h_key,
+            "new_or_updated_files": new_files,
+            "total_indexed_files": overall["total_indexed_files"],
+            "total_shards": overall["total_shards"],
+            "window_by_genre": [
+                {"genre": g, "count": cnt}
+                for g, cnt in sorted(win_genre_map.items(), key=lambda kv: (-kv[1], kv[0]))[:7]
+            ],
+            "overall_by_genre": list(overall["overall_by_genre"]),
+            "top_projects": [
+                {
+                    "project_tag": pt,
+                    "genre": g,
+                    "count": int(val[0]),
+                    "sample_mod_id": str(val[1]),
+                }
+                for (pt, g), val in sorted(win_proj_map.items(), key=lambda kv: (-int(kv[1][0]), kv[0][0]))[:6]
+            ],
+            "representative_shards": sorted(
+                win_shard_map.values(),
+                key=lambda s: (-int(s["count"]), str(s["mod_id"])),
+            )[:5],
+        }
+        if use_cache:
+            with self._lock:
+                if len(self._corpus_growth_cache) > 16:
+                    self._corpus_growth_cache.clear()
+                self._corpus_growth_cache[(self._corpus_write_gen, h_key)] = (now, summary)
+        return summary
+
+    def delete_activity_window(
+        self,
+        *,
+        hours: float | None = 24.0,
+        pc_target: str | None = None,
+        include_chat_turns: bool = False,
+        now_ts: float | None = None,
+    ) -> dict[str, int]:
+        """指定時間窓・PCノードの行動ログ（activity_murmur_log / episodes / 任意で chat_turns）を安全削除する。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        cutoff: float | None = None
+        if hours is not None:
+            h_val = float(hours)
+            if h_val <= 0.0:
+                raise ValueError("'hours' must be a positive number or null for all history.")
+            cutoff = now - h_val * 3600.0
+
+        norm_pc = str(pc_target).strip().lower() if pc_target is not None and str(pc_target).strip() else None
+        delete_local_episodes = norm_pc is None or norm_pc in ("notebook", "local")
+
+        with self._lock:
+            # 1) activity_murmur_log
+            m_clauses: list[str] = []
+            m_params: list[Any] = []
+            if cutoff is not None:
+                m_clauses.append("created_at >= ?")
+                m_params.append(cutoff)
+            if norm_pc is not None:
+                m_clauses.append("LOWER(pc_target) = ?")
+                m_params.append(norm_pc)
+            m_where = f"WHERE {' AND '.join(m_clauses)}" if m_clauses else ""
+            cur_m = self._conn.execute(f"DELETE FROM activity_murmur_log {m_where}", m_params)
+            deleted_murmurs = int(cur_m.rowcount)
+
+            # 2) episodes (triggers automatically keep episodes_fts in sync)
+            deleted_episodes = 0
+            if delete_local_episodes:
+                if cutoff is not None:
+                    cur_e = self._conn.execute(
+                        "DELETE FROM episodes WHERE updated_at >= ? OR started_at >= ?",
+                        (cutoff, cutoff),
+                    )
+                else:
+                    cur_e = self._conn.execute("DELETE FROM episodes")
+                deleted_episodes = int(cur_e.rowcount)
+
+            # 3) optional chat_turns
+            deleted_chat_turns = 0
+            if include_chat_turns:
+                if cutoff is not None:
+                    cur_c = self._conn.execute(
+                        "DELETE FROM chat_turns WHERE created_at >= ?",
+                        (cutoff,),
+                    )
+                else:
+                    cur_c = self._conn.execute("DELETE FROM chat_turns")
+                deleted_chat_turns = int(cur_c.rowcount)
+
+            self._conn.commit()
+
+        return {
+            "deleted_murmurs": deleted_murmurs,
+            "deleted_episodes": deleted_episodes,
+            "deleted_chat_turns": deleted_chat_turns,
+            "total_deleted": deleted_murmurs + deleted_episodes + deleted_chat_turns,
+        }
+
+    # --- Secretary Commitments (v0.10.0) ---
+
+    def create_commitment(
+        self,
+        commitment_id: str,
+        title: str,
+        detail: str = "",
+        status: str = "open",
+        priority: str = "normal",
+        due_at: float | None = None,
+        remind_at: float | None = None,
+        trigger_mode: str = "any_pause",
+        project_tag: str = "",
+        source: str = "chat",
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        """秘書の約束・タスクを新規作成（全文字列スクラブ済）して辞書を返す。"""
+        cid = str(commitment_id or "").strip()
+        if not cid:
+            raise ValueError("commitment_id must be non-empty")
+        clean_title = _scrub_commitment_text(title, max_len=240)
+        if not clean_title:
+            raise ValueError("title must be non-empty")
+        clean_detail = _scrub_commitment_text(detail, max_len=800)
+        clean_tag = _scrub_commitment_text(project_tag, max_len=64)
+        st = status if status in _COMMITMENT_VALID_STATUSES else "open"
+        prio = priority if priority in _COMMITMENT_VALID_PRIORITIES else "normal"
+        trig = trigger_mode if trigger_mode in _COMMITMENT_VALID_TRIGGERS else "any_pause"
+        src = str(source or "chat").strip().lower()[:32] or "chat"
+        now = float(created_at) if created_at is not None else time.time()
+        due_val = float(due_at) if due_at is not None else None
+        rem_val = float(remind_at) if remind_at is not None else None
+        completed_val = now if st == "done" else None
+
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO secretary_commitments (
+                    commitment_id, title, detail, status, priority,
+                    due_at, remind_at, trigger_mode, project_tag, source,
+                    remind_count, last_reminded_at, created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0.0, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    clean_title,
+                    clean_detail,
+                    st,
+                    prio,
+                    due_val,
+                    rem_val,
+                    trig,
+                    clean_tag,
+                    src,
+                    now,
+                    now,
+                    completed_val,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM secretary_commitments WHERE commitment_id = ?",
+                (cid,),
+            ).fetchone()
+            return dict(row) if row is not None else {}
+
+    def get_commitment(self, commitment_id: str) -> dict[str, Any] | None:
+        """commitment_id で単一のタスクを取得する。"""
+        cid = str(commitment_id or "").strip()
+        if not cid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM secretary_commitments WHERE commitment_id = ?",
+                (cid,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_commitments(
+        self,
+        status: str = "open",
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """タスク一覧を取得する（status='open' は open+snoozed を返す）。"""
+        st = str(status or "open").strip().lower()
+        lim = max(1, min(200, int(limit)))
+        order_sql = (
+            "ORDER BY "
+            "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, "
+            "CASE WHEN remind_at IS NULL THEN 1 ELSE 0 END ASC, "
+            "remind_at ASC, created_at DESC LIMIT ?"
+        )
+        with self._lock:
+            if st == "all":
+                rows = self._conn.execute(
+                    f"SELECT * FROM secretary_commitments {order_sql}",
+                    (lim,),
+                ).fetchall()
+            elif st == "open":
+                rows = self._conn.execute(
+                    f"SELECT * FROM secretary_commitments WHERE status IN ('open', 'snoozed') {order_sql}",
+                    (lim,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"SELECT * FROM secretary_commitments WHERE status = ? {order_sql}",
+                    (st, lim),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_commitment_status(
+        self,
+        commitment_id: str,
+        *,
+        status: str | None = None,
+        remind_at: float | None = None,
+        due_at: float | None = None,
+        priority: str | None = None,
+        title: str | None = None,
+        detail: str | None = None,
+        trigger_mode: str | None = None,
+        project_tag: str | None = None,
+        remind_count_delta: int = 0,
+        last_reminded_at: float | None = None,
+        completed_at: float | None = None,
+        clear_completed_at: bool = False,
+        clear_remind_at: bool = False,
+        updated_at: float | None = None,
+    ) -> dict[str, Any] | None:
+        """タスクの状態・時刻・メタデータを更新して更新後の辞書を返す。"""
+        cid = str(commitment_id or "").strip()
+        if not cid:
+            return None
+        now = float(updated_at) if updated_at is not None else time.time()
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now]
+
+        if status is not None:
+            if status not in _COMMITMENT_VALID_STATUSES:
+                raise ValueError(f"Invalid commitment status: {status!r}")
+            sets.append("status = ?")
+            params.append(status)
+        if clear_remind_at:
+            sets.append("remind_at = NULL")
+        elif remind_at is not None:
+            sets.append("remind_at = ?")
+            params.append(float(remind_at))
+        if due_at is not None:
+            sets.append("due_at = ?")
+            params.append(float(due_at))
+        if priority is not None:
+            if priority not in _COMMITMENT_VALID_PRIORITIES:
+                raise ValueError(f"Invalid commitment priority: {priority!r}")
+            sets.append("priority = ?")
+            params.append(priority)
+        if title is not None:
+            clean_t = _scrub_commitment_text(title, max_len=240)
+            if clean_t:
+                sets.append("title = ?")
+                params.append(clean_t)
+        if detail is not None:
+            sets.append("detail = ?")
+            params.append(_scrub_commitment_text(detail, max_len=800))
+        if trigger_mode is not None and trigger_mode in _COMMITMENT_VALID_TRIGGERS:
+            sets.append("trigger_mode = ?")
+            params.append(trigger_mode)
+        if project_tag is not None:
+            sets.append("project_tag = ?")
+            params.append(_scrub_commitment_text(project_tag, max_len=64))
+        if int(remind_count_delta) != 0:
+            sets.append("remind_count = MAX(0, remind_count + ?)")
+            params.append(int(remind_count_delta))
+        if last_reminded_at is not None:
+            sets.append("last_reminded_at = ?")
+            params.append(float(last_reminded_at))
+        if clear_completed_at:
+            sets.append("completed_at = NULL")
+        elif completed_at is not None:
+            sets.append("completed_at = ?")
+            params.append(float(completed_at))
+
+        params.append(cid)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE secretary_commitments SET {', '.join(sets)} WHERE commitment_id = ?",
+                params,
+            )
+            if int(cur.rowcount) <= 0:
+                return None
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM secretary_commitments WHERE commitment_id = ?",
+                (cid,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def due_commitments_for_reminder(
+        self,
+        now_ts: float,
+        *,
+        include_micro_pause: bool = True,
+        cooldown_sec: float = 1800.0,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """現在リマインド候補となるタスクを優先度・期限順に返す。"""
+        now = float(now_ts)
+        cd = max(0.0, float(cooldown_sec))
+        lim = max(1, min(50, int(limit)))
+        with self._lock:
+            if include_micro_pause:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM secretary_commitments
+                    WHERE status IN ('open', 'snoozed')
+                      AND (last_reminded_at <= 0.0 OR (? - last_reminded_at) >= ?)
+                      AND (
+                            (remind_at IS NOT NULL AND remind_at <= ?)
+                         OR (status = 'open' AND remind_at IS NULL AND trigger_mode IN ('micro_pause', 'any_pause'))
+                      )
+                    ORDER BY
+                        CASE WHEN remind_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+                        CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC,
+                        remind_at ASC,
+                        created_at ASC
+                    LIMIT ?
+                    """,
+                    (now, cd, now, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM secretary_commitments
+                    WHERE status IN ('open', 'snoozed')
+                      AND (last_reminded_at <= 0.0 OR (? - last_reminded_at) >= ?)
+                      AND remind_at IS NOT NULL AND remind_at <= ?
+                    ORDER BY
+                        CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC,
+                        remind_at ASC,
+                        created_at ASC
+                    LIMIT ?
+                    """,
+                    (now, cd, now, lim),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_commitments_window(
+        self,
+        cutoff_ts: float,
+    ) -> dict[str, int]:
+        """ダイジェスト用の未完了件数・直近完了件数を高速集計する。"""
+        with self._lock:
+            open_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM secretary_commitments WHERE status IN ('open', 'snoozed')"
+            ).fetchone()
+            done_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM secretary_commitments WHERE status = 'done' AND completed_at IS NOT NULL AND completed_at >= ?",
+                (float(cutoff_ts),),
+            ).fetchone()
+            return {
+                "open_count": int(open_row["cnt"]) if open_row else 0,
+                "completed_window_count": int(done_row["cnt"]) if done_row else 0,
+            }
+
+    def delete_commitment(self, commitment_id: str) -> bool:
+        """タスクを物理削除する。削除できれば True を返す。"""
+        cid = str(commitment_id or "").strip()
+        if not cid:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM secretary_commitments WHERE commitment_id = ?",
+                (cid,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount) > 0
 
     def close(self) -> None:
         """SQLite 接続を閉じる。"""

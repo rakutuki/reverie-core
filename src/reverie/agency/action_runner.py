@@ -34,6 +34,8 @@ ALLOWED_ACTION_KINDS = frozenset(
         "save_research_note",
         "compact_managed_mods",
         "enqueue_background_task",
+        "commitment_upsert",
+        "commitment_complete",
     }
 )
 
@@ -360,6 +362,10 @@ class ApprovedActionRunner:
             return self._do_save_research_note(action_id, params)
         if action_kind == "compact_managed_mods":
             return self._do_compact_managed_mods(params)
+        if action_kind == "commitment_upsert":
+            return self._do_commitment_upsert(action_id, params)
+        if action_kind == "commitment_complete":
+            return self._do_commitment_complete(params)
         return self._do_enqueue_background_task(params)
 
     def _do_glossary_upsert(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -501,6 +507,69 @@ class ApprovedActionRunner:
             raise RuntimeError(f"enqueue_job returned no job_id: {res}")
         return {"job_id": job_id}
 
+    def _do_commitment_upsert(self, action_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        cid = str(params.get("commitment_id") or "").strip()
+        existing = self.db.get_commitment(cid) if cid else None
+        if existing is not None:
+            updated = self.db.update_commitment_status(
+                cid,
+                title=params.get("title"),
+                detail=params.get("detail"),
+                priority=params.get("priority"),
+                due_at=params.get("due_at"),
+                remind_at=params.get("remind_at"),
+                trigger_mode=params.get("trigger_mode"),
+                project_tag=params.get("project_tag"),
+                status=params.get("status"),
+            )
+            return {
+                "commitment_id": cid,
+                "had_existing": True,
+                "previous": copy.deepcopy(existing),
+                "current": copy.deepcopy(updated),
+            }
+        new_cid = cid or f"cmt_{secrets.token_hex(5)}"
+        title = str(params.get("title") or "").strip()
+        if not title:
+            raise ValueError("commitment_upsert requires title")
+        created = self.db.create_commitment(
+            commitment_id=new_cid,
+            title=title,
+            detail=str(params.get("detail") or ""),
+            status=str(params.get("status") or "open"),
+            priority=str(params.get("priority") or "normal"),
+            due_at=params.get("due_at"),
+            remind_at=params.get("remind_at"),
+            trigger_mode=str(params.get("trigger_mode") or "micro_pause"),
+            project_tag=str(params.get("project_tag") or ""),
+            source=str(params.get("source") or "action_runner"),
+        )
+        return {
+            "commitment_id": new_cid,
+            "had_existing": False,
+            "previous": None,
+            "current": copy.deepcopy(created),
+        }
+
+    def _do_commitment_complete(self, params: dict[str, Any]) -> dict[str, Any]:
+        cid = str(params.get("commitment_id") or "").strip()
+        if not cid:
+            raise ValueError("commitment_complete requires commitment_id")
+        existing = self.db.get_commitment(cid)
+        if existing is None:
+            raise KeyError(f"Unknown commitment_id: {cid}")
+        now = time.time()
+        updated = self.db.update_commitment_status(
+            cid,
+            status="done",
+            completed_at=now,
+        )
+        return {
+            "commitment_id": cid,
+            "previous": copy.deepcopy(existing),
+            "current": copy.deepcopy(updated),
+        }
+
     # --- ロールバック ---
 
     def rollback_action(self, action_id: str) -> dict[str, Any]:
@@ -523,6 +592,10 @@ class ApprovedActionRunner:
                 summary = self._undo_save_research_note(rollback)
             elif kind == "compact_managed_mods":
                 summary = self._undo_compact_managed_mods(rollback)
+            elif kind == "commitment_upsert":
+                summary = self._undo_commitment_upsert(rollback)
+            elif kind == "commitment_complete":
+                summary = self._undo_commitment_complete(rollback)
             else:
                 summary = self._undo_enqueue_background_task(rollback)
 
@@ -654,6 +727,47 @@ class ApprovedActionRunner:
             raise RuntimeError("dual_brain is not available")
         res = self.dual_brain.cancel_job(job_id)
         return {"cancelled_job_id": job_id, "result": res if isinstance(res, dict) else None}
+
+    def _undo_commitment_upsert(self, rollback: dict[str, Any]) -> dict[str, Any]:
+        cid = str(rollback.get("commitment_id") or "").strip()
+        if not cid:
+            raise ValueError("rollback record has no commitment_id")
+        prev = rollback.get("previous")
+        if rollback.get("had_existing") and isinstance(prev, dict):
+            self.db.update_commitment_status(
+                cid,
+                title=prev.get("title"),
+                detail=prev.get("detail"),
+                status=prev.get("status"),
+                priority=prev.get("priority"),
+                due_at=prev.get("due_at"),
+                remind_at=prev.get("remind_at"),
+                clear_remind_at=prev.get("remind_at") is None,
+                trigger_mode=prev.get("trigger_mode"),
+                project_tag=prev.get("project_tag"),
+                completed_at=prev.get("completed_at"),
+                clear_completed_at=prev.get("completed_at") is None,
+            )
+            return {"restored_previous": True, "commitment_id": cid}
+        deleted = self.db.delete_commitment(cid)
+        return {"deleted": bool(deleted), "commitment_id": cid}
+
+    def _undo_commitment_complete(self, rollback: dict[str, Any]) -> dict[str, Any]:
+        cid = str(rollback.get("commitment_id") or "").strip()
+        if not cid:
+            raise ValueError("rollback record has no commitment_id")
+        prev = rollback.get("previous")
+        if not isinstance(prev, dict):
+            raise ValueError("rollback record has no previous commitment state")
+        self.db.update_commitment_status(
+            cid,
+            status=str(prev.get("status") or "open"),
+            completed_at=prev.get("completed_at"),
+            clear_completed_at=prev.get("completed_at") is None,
+            remind_at=prev.get("remind_at"),
+            clear_remind_at=prev.get("remind_at") is None,
+        )
+        return {"restored_status": str(prev.get("status") or "open"), "commitment_id": cid}
 
     # --- 一覧 ---
 

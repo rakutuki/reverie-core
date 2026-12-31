@@ -13,7 +13,7 @@ import getpass
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from reverie.memory.episodes_db import _build_corpus_search_tokens, _safe_corpus_fts_query
 from reverie.senses.privacy_filter import scrub_sensitive_text
@@ -492,8 +492,80 @@ def infer_source_label(root_slug: str, lang: str = "ja") -> str:
     return "ノートPC" if is_ja else "Notebook"
 
 
+_ELLIPTICAL_FOLLOWUP_PATTERNS: tuple[str, ...] = (
+    "それ",
+    "これ",
+    "あれ",
+    "さっき",
+    "先ほど",
+    "続き",
+    "もっと詳しく",
+    "もう少し詳しく",
+    "詳しく",
+    "他には",
+    "ほかに",
+    "別の",
+    "関係は",
+    "どうだった",
+    "デスクトップの方",
+    "デスクトップ側",
+    "ubuntuの方",
+    "ubuntu側",
+    "ノートの方",
+    "ノート側",
+    "具体的には",
+    "more about",
+    "tell me more",
+    "elaborate",
+    "what else",
+    "any other",
+    "how about desktop",
+    "how about ubuntu",
+    "that shard",
+    "that file",
+    "previous",
+    "earlier",
+)
+
+_FOLLOWUP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "それ",
+        "これ",
+        "あれ",
+        "さっき",
+        "先ほど",
+        "もっと",
+        "もう少し",
+        "詳しく",
+        "教えて",
+        "関係",
+        "どう",
+        "だった",
+        "他に",
+        "ほか",
+        "です",
+        "ます",
+        "ある",
+        "いる",
+        "する",
+        "して",
+        "what",
+        "that",
+        "this",
+        "more",
+        "about",
+        "tell",
+        "else",
+        "with",
+        "from",
+        "have",
+        "been",
+    }
+)
+
+
 class CorpusRecallRouter:
-    """2-stage pinpoint corpus recall router (SQLite FTS5 + CJK bigrams + contextual re-ranking)."""
+    """2-stage pinpoint corpus recall router (SQLite FTS5 + CJK bigrams + contextual/recency/diversity re-ranking)."""
 
     def __init__(
         self,
@@ -515,18 +587,140 @@ class CorpusRecallRouter:
             return "local"
         return ""
 
+    @staticmethod
+    def _is_elliptical_followup(query: str) -> bool:
+        raw = str(query or "").strip()
+        if not raw:
+            return False
+        low = raw.lower()
+        if any(pat in low for pat in _ELLIPTICAL_FOLLOWUP_PATTERNS):
+            return True
+        if len(raw) <= 14:
+            content_toks = [
+                tok
+                for tok in re.findall(r"[a-z0-9]{2,}|[\u3040-\u30ff\u3400-\u9fff]{2,}", low)
+                if tok not in _FOLLOWUP_STOPWORDS
+            ]
+            if len(content_toks) <= 1:
+                return True
+        return False
+
+    @staticmethod
+    def _extract_followup_terms(
+        recent_chat_turns: Sequence[dict[str, Any]] | None,
+        *,
+        now_ts: float,
+        window_sec: float = 1800.0,
+    ) -> tuple[list[str], set[str]]:
+        """Extract carry-over keywords and referenced shard mod_ids from recent chat turns."""
+        if not recent_chat_turns:
+            return [], set()
+        terms: list[str] = []
+        seen: set[str] = set()
+        ref_mods: set[str] = set()
+        cutoff = now_ts - max(60.0, float(window_sec))
+        # Inspect newest turns first
+        for turn in reversed(list(recent_chat_turns)):
+            if not isinstance(turn, dict):
+                continue
+            created_at = float(turn.get("created_at") or 0.0)
+            if created_at > 0.0 and created_at < cutoff:
+                continue
+            mods = turn.get("referenced_mods")
+            if isinstance(mods, list):
+                for m in mods:
+                    ms = str(m or "").strip()
+                    if ms:
+                        ref_mods.add(ms)
+                        # Extract project_tag from reverie.rom.<root>.<genre>.<proj>.sNN
+                        parts = ms.split(".")
+                        if len(parts) >= 6 and parts[0] == "reverie" and parts[1] == "rom":
+                            pt = parts[4].strip().lower()
+                            if pt and pt != "general" and pt not in seen:
+                                seen.add(pt)
+                                terms.append(pt)
+            role = str(turn.get("role") or "").lower()
+            if role == "user":
+                content = str(turn.get("content") or "")
+                for tok in re.findall(r"[A-Za-z0-9_]{2,}|[\u30a0-\u30ff\u4e00-\u9fff]{2,}", content):
+                    low = tok.lower()
+                    if low in _FOLLOWUP_STOPWORDS or low in seen:
+                        continue
+                    seen.add(low)
+                    terms.append(tok)
+                    if len(terms) >= 8:
+                        break
+            if len(terms) >= 8:
+                break
+        return terms[:8], ref_mods
+
+    @staticmethod
+    def _recency_bonus(row: dict[str, Any], now_ts: float) -> float:
+        mtime_ns = int(row.get("mtime_ns") or 0)
+        mtime_sec = (mtime_ns / 1_000_000_000.0) if mtime_ns > 1_000_000_000_000_000_000 else 0.0
+        ingested_sec = float(row.get("ingested_at") or 0.0)
+        latest_ts = max(mtime_sec, ingested_sec)
+        if latest_ts <= 0.0:
+            return 0.0
+        age_sec = max(0.0, now_ts - min(latest_ts, now_ts))
+        if age_sec <= 86400.0:
+            return 0.22
+        if age_sec <= 7.0 * 86400.0:
+            return 0.12
+        if age_sec <= 30.0 * 86400.0:
+            return 0.05
+        return 0.0
+
+    @staticmethod
+    def _apply_diversity_cap(scored: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+        """Prevent a single shard or folder from monopolizing top results when limit >= 3."""
+        if limit < 3 or len(scored) <= 2:
+            return scored[:limit]
+        max_per_group = 2
+        selected: list[dict[str, Any]] = []
+        deferred: list[dict[str, Any]] = []
+        mod_counts: dict[str, int] = {}
+        folder_counts: dict[str, int] = {}
+
+        for item in scored:
+            mod_key = str(item.get("mod_id") or "")
+            rel = str(item.get("rel_path") or "").replace("\\", "/")
+            parent_dir = rel.rsplit("/", 1)[0].lower() if "/" in rel else ""
+            folder_key = f"{str(item.get('project_tag') or 'general').lower()}:{parent_dir}"
+            m_ok = (not mod_key) or (mod_counts.get(mod_key, 0) < max_per_group)
+            f_ok = folder_counts.get(folder_key, 0) < max_per_group
+            if m_ok and f_ok:
+                selected.append(item)
+                if mod_key:
+                    mod_counts[mod_key] = mod_counts.get(mod_key, 0) + 1
+                folder_counts[folder_key] = folder_counts.get(folder_key, 0) + 1
+                if len(selected) >= limit:
+                    return selected
+            else:
+                deferred.append(item)
+
+        for item in deferred:
+            if len(selected) >= limit:
+                break
+            selected.append(item)
+        return selected
+
     def recall(
         self,
         query: str,
         *,
         active_project: str | None = None,
+        recent_project_tags: Sequence[str] | None = None,
+        recent_chat_turns: Sequence[dict[str, Any]] | None = None,
         genre: str | None = None,
         root_slug: str | None = None,
         limit: int = 4,
         lang: str = "ja",
+        now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Search indexed local/SSH corpus and return top scrubbed pinpoint hits in < 10 ms."""
+        """Search indexed local/SSH corpus with recency, active-project, diversity, and follow-up expansion in < 15 ms."""
         t0 = time.perf_counter()
+        now = float(now_ts) if now_ts is not None else time.time()
         raw_q = str(query or "").strip()
         lim = max(1, min(20, int(limit)))
         clean_q = _strip_os_usernames_from_text(raw_q)
@@ -534,22 +728,59 @@ class CorpusRecallRouter:
         explicit_genre = str(genre).strip().lower() if genre and str(genre).strip() else None
         if explicit_genre and explicit_genre not in CANONICAL_GENRES:
             explicit_genre = None
-        inferred_genre, _ = classify_corpus_item("query.txt", raw_q)
-        target_genre_hint = explicit_genre or (inferred_genre if inferred_genre != "general" else "")
-        pc_hint = self._infer_pc_hint(raw_q.lower())
 
+        is_followup = self._is_elliptical_followup(raw_q)
+        followup_terms, followup_ref_mods = self._extract_followup_terms(
+            recent_chat_turns,
+            now_ts=now,
+            window_sec=1800.0,
+        )
+
+        effective_q = raw_q
+        expanded_query_used = False
         raw_rows = self.db.search_corpus_fts(
             raw_q,
             genre=explicit_genre,
             root_slug=root_slug,
-            limit=max(lim * 4, 16),
+            limit=max(lim * 6, 24),
         )
+
+        # Follow-up expansion when the utterance is elliptical or has weak/no standalone hits
+        if followup_terms and (is_followup or len(raw_rows) < min(2, lim)):
+            expanded_q = f"{raw_q} {' '.join(followup_terms)}".strip()
+            exp_rows = self.db.search_corpus_fts(
+                expanded_q,
+                genre=explicit_genre,
+                root_slug=root_slug,
+                limit=max(lim * 6, 24),
+            )
+            if exp_rows:
+                merged_by_key: dict[str, dict[str, Any]] = {}
+                for r in raw_rows:
+                    merged_by_key[str(r.get("path_key") or "")] = r
+                for r in exp_rows:
+                    pk = str(r.get("path_key") or "")
+                    if pk not in merged_by_key:
+                        merged_by_key[pk] = r
+                raw_rows = list(merged_by_key.values())
+                effective_q = expanded_q
+                expanded_query_used = True
+
+        inferred_genre, _ = classify_corpus_item("query.txt", effective_q)
+        target_genre_hint = explicit_genre or (inferred_genre if inferred_genre != "general" else "")
+        pc_hint = self._infer_pc_hint(raw_q.lower())
 
         q_tokens = [
             tok
-            for tok in re.findall(r"[a-z0-9]{2,}|[\u3040-\u30ff\u3400-\u9fff]{2,}", raw_q.lower())
+            for tok in re.findall(r"[a-z0-9]{2,}|[\u3040-\u30ff\u3400-\u9fff]{2,}", effective_q.lower())
+            if tok not in _FOLLOWUP_STOPWORDS
         ]
         active_proj_low = str(active_project or "").strip().lower()
+        recent_proj_set = {
+            str(pt or "").strip().lower()
+            for pt in (recent_project_tags or ())
+            if str(pt or "").strip() and str(pt or "").strip().lower() not in ("general", "none")
+        }
 
         scored: list[dict[str, Any]] = []
         for row in raw_rows:
@@ -561,13 +792,21 @@ class CorpusRecallRouter:
 
             row_genre = str(row.get("genre") or "general")
             row_proj = str(row.get("project_tag") or "general")
+            row_proj_low = row_proj.lower()
             row_slug = str(row.get("root_slug") or "")
+            row_mod_id = str(row.get("mod_id") or "")
             row_rel = str(row.get("rel_path") or "")
             row_rel_low = row_rel.lower()
 
             bonus = 0.0
-            if active_proj_low and (active_proj_low == row_proj.lower() or active_proj_low in row_rel_low):
+            if active_proj_low and (active_proj_low == row_proj_low or active_proj_low in row_rel_low):
                 bonus += 0.35
+            if recent_proj_set and (
+                row_proj_low in recent_proj_set
+                or any(len(rp) >= 3 and rp in row_rel_low for rp in recent_proj_set)
+            ):
+                bonus += 0.20
+            bonus += self._recency_bonus(row, now)
             if target_genre_hint and row_genre == target_genre_hint:
                 bonus += 0.25
             if pc_hint == "ubuntu" and row_slug.startswith("ssh_") and "ubuntu" in row_slug:
@@ -576,6 +815,8 @@ class CorpusRecallRouter:
                 bonus += 0.35
             elif pc_hint == "local" and not row_slug.startswith("ssh_"):
                 bonus += 0.25
+            if expanded_query_used and row_mod_id and row_mod_id in followup_ref_mods:
+                bonus += 0.15
 
             path_hits = sum(1 for tok in q_tokens[:8] if tok in row_rel_low)
             if path_hits > 0:
@@ -586,7 +827,7 @@ class CorpusRecallRouter:
             clean_excerpt = _strip_os_usernames_from_text(str(row.get("excerpt_summary") or ""))[:420]
             scored.append(
                 {
-                    "mod_id": str(row.get("mod_id") or ""),
+                    "mod_id": row_mod_id,
                     "root_slug": row_slug,
                     "source_label": infer_source_label(row_slug, lang=lang),
                     "genre": row_genre,
@@ -600,7 +841,7 @@ class CorpusRecallRouter:
             )
 
         scored.sort(key=lambda item: (-float(item["score"]), str(item["rel_path"])))
-        top_hits = scored[:lim]
+        top_hits = self._apply_diversity_cap(scored, lim)
 
         recalled_shards: list[str] = []
         seen_shards: set[str] = set()
@@ -610,12 +851,13 @@ class CorpusRecallRouter:
                 seen_shards.add(mid)
                 recalled_shards.append(mid)
 
-        prompt_snippet = self.format_recall_context(top_hits, max_chars=1200)
+        prompt_snippet = self.format_recall_context(top_hits, max_chars=950)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "status": "ok",
             "query": clean_q,
             "inferred_genre": inferred_genre,
+            "expanded_query_used": expanded_query_used,
             "hits": top_hits,
             "recalled_shards": recalled_shards,
             "prompt_snippet": prompt_snippet,

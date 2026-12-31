@@ -85,8 +85,10 @@ class SleepConsolidator:
         p2_retry_backoff_sec: float = 0.3,
         max_p2_retries: int = 2,
         telemetry: Any = None,
+        embodied_state: Any = None,
     ) -> None:
         self.telemetry = telemetry
+        self.embodied_state = embodied_state
         self.db = db
         self.engram = engram
         self.governor = governor
@@ -184,6 +186,25 @@ class SleepConsolidator:
                 }
 
         episodes = self.db.get_unconsolidated_episodes(project=project_filter)
+        if self.embodied_state is not None:
+            try:
+                self.embodied_state.set_state("consolidating", detail="sleep_cycle")
+            except Exception:
+                pass
+        try:
+            return self._run_sleep_cycle_body(episodes, glossary_curator=glossary_curator)
+        finally:
+            if self.embodied_state is not None:
+                try:
+                    self.embodied_state.clear_state(expected_state="consolidating")
+                except Exception:
+                    pass
+
+    def _run_sleep_cycle_body(
+        self,
+        episodes: list[dict[str, Any]],
+        glossary_curator: Any = None,
+    ) -> dict[str, Any]:
         staging_dir = self.runtime_dir / "sleep_staging"
         staging_dir.mkdir(parents=True, exist_ok=True)
         self.managed_mods_dir.mkdir(parents=True, exist_ok=True)

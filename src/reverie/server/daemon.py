@@ -29,6 +29,7 @@ from reverie.agency.action_runner import (
     ActionSecurityViolationError,
     ApprovedActionRunner,
 )
+from reverie.agency.commitment_ledger import CommitmentLedger
 from reverie.agency.dual_brain import (
     DualBrainCoordinator,
     classify_dual_brain_request,
@@ -43,13 +44,21 @@ from reverie.agency.focus_fsm import (
     UserFocusFSM,
 )
 from reverie.agency.proactive_gate import AdaptivePresenceEngine, ProposalCandidate
+from reverie.agency.research_engine import (
+    ResearchEngine,
+    SSRFBlockedError,
+    detect_research_intent,
+    is_save_last_research_intent,
+)
 from reverie.avatar.avatar_service import AvatarAssetSecurityError, AvatarService
+from reverie.avatar.embodied_state import EmbodiedStateController
 from reverie.avatar.lipsync_synth import synthesize_text_lipsync_50hz
 from reverie.gui import launch_avatar_window, spawn_mascot_overlay
 from reverie.overlay.win32_overlay import OverlayConfig, load_overlay_config, save_overlay_config
 from reverie.config import FORBIDDEN_LOCAL_PORT, PolicyConfig, ReverieConfig
 from reverie.memory.context_prewarmer import ContextPreWarmer
 from reverie.memory.corpus_taxonomy import CorpusRecallRouter
+from reverie.memory.daily_digest import DailyDigestEngine
 from reverie.memory.engram_client import EngramKernelClient
 from reverie.memory.episodes_db import EpisodesDB
 from reverie.memory.mod_governor import ModGovernanceViolationError, ModGovernor
@@ -383,9 +392,31 @@ class ReverieDaemon:
             db=self.db,
         )
         self.event_bus = EventBus(history_limit=120)
+        self.embodied_state = EmbodiedStateController(event_bus=self.event_bus)
+        self.sleep.embodied_state = self.embodied_state
         self.corpus_recall = CorpusRecallRouter(
             db=self.db,
             engram=self.engram,
+            managed_mods_dir=config.managed_mods_dir,
+        )
+        self.research_engine = ResearchEngine(
+            config=config,
+            policy=self.policy,
+            db=self.db,
+            corpus_recall=self.corpus_recall,
+        )
+        self.commitments = CommitmentLedger(
+            db=self.db,
+            event_bus=self.event_bus,
+        )
+        self.daily_digest = DailyDigestEngine(
+            db=self.db,
+            multi_pc_mesh=self.multi_pc_mesh,
+            governor=self.governor,
+            telemetry=self.telemetry,
+            engram=self.engram,
+            privacy=self.privacy,
+            runtime_dir=config.runtime_dir,
             managed_mods_dir=config.managed_mods_dir,
         )
         self.murmur_engine = AmbientMurmurEngine(
@@ -432,6 +463,8 @@ class ReverieDaemon:
             db=self.db,
             event_bus=self.event_bus,
             action_runner=self.action_runner,
+            research_engine=self.research_engine,
+            embodied_state=self.embodied_state,
             min_turn_gap_sec=config.callback_min_turn_gap_sec,
             play_audio=False,
         )
@@ -848,6 +881,13 @@ class ReverieDaemon:
             except Exception:
                 activity_murmur = None
 
+        # v0.10.0: Embodied state TTL/idle-wander tick & FocusFSM-aware proactive commitment reminder
+        try:
+            self.embodied_state.tick(idle_sec=float(getattr(snap, "idle_sec", 0.0) or 0.0))
+        except Exception:
+            pass
+        commitment_reminder = self._proactive_commitment_tick(focus_state=focus_state)
+
         return {
             "status": "ok",
             "focus_state": focus_state,
@@ -865,7 +905,45 @@ class ReverieDaemon:
             "log_error_proposal": log_scan["proposal"],
             "self_study": self_study_slice,
             "activity_murmur": activity_murmur,
+            "commitment_reminder": commitment_reminder,
+            "embodied_state": self.embodied_state.get_state(),
         }
+
+    def _proactive_commitment_tick(
+        self,
+        *,
+        focus_state: str,
+        now_ts: float | None = None,
+        play_audio: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """FocusFSM・プレゼンス・C: 100GB 床凍結を配慮して期限/一息リマインドを優しく声かけする。"""
+        try:
+            snap_tele = self.telemetry.sample()
+            storage_frozen = bool(getattr(snap_tele, "storage_freeze_active", False))
+        except Exception:
+            storage_frozen = False
+        ui_lang = str(load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        try:
+            rem = self.commitments.pick_proactive_reminder(
+                focus_state=focus_state,
+                presence_mode=self.policy.presence_mode,
+                now_ts=now_ts,
+                storage_frozen=storage_frozen,
+                lang=ui_lang,
+            )
+        except Exception:
+            return None
+        if rem is None:
+            return None
+        self.embodied_state.set_state("eureka", detail="commitment_reminder", force=True)
+        self._dispatch_partner_reply_speech(
+            str(rem.get("message") or ""),
+            emotion=str(rem.get("emotion") or "sparkle"),
+            focus_state=focus_state,
+            explicit_play_audio=play_audio,
+            extra_partner_payload={"commitment_reminder": rem.get("commitment")},
+        )
+        return rem
 
     def attach_tray_supervisor(self, tray: Any) -> None:
         """Attach an active Win32TraySupervisor so status/avatar endpoints expose hotkey info."""
@@ -915,6 +993,7 @@ class ReverieDaemon:
                 },
             )
         self._last_power_saver_active = ps_active
+        state["embodied_state"] = self.embodied_state.get_state()
         return state
 
     def get_avatar_catalog(self, engram_status: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1331,6 +1410,8 @@ class ReverieDaemon:
             },
             "pending_actions_count": pending_actions_count,
             "pending_proposals_count": len(self.presence.list_pending()),
+            "open_commitments_count": len(self.commitments.list(status="open", limit=30)),
+            "embodied_state": self.embodied_state.get_state(),
             "sse_subscribers": self.event_bus.subscriber_count,
             "relay_running": self.voice_relay.is_running,
         }
@@ -1574,47 +1655,51 @@ class ReverieDaemon:
 
         if not safe_reply:
             return {"tts_spoken": False, "play_audio": False, "mode": "empty", "reason": "empty_reply"}
-        if already_spoken_stream:
-            return {"tts_spoken": True, "play_audio": bool(explicit_play_audio), "mode": "stream_tts", "reason": "stream_tts"}
+        self.embodied_state.set_state("speaking", detail="partner_reply", emotion_hint=emotion, force=True)
+        try:
+            if already_spoken_stream:
+                return {"tts_spoken": True, "play_audio": bool(explicit_play_audio), "mode": "stream_tts", "reason": "stream_tts"}
 
-        want_tts, eff_play_audio, reason = self._resolve_tts_policy(
-            explicit_play_audio=explicit_play_audio,
-            focus_state=focus_state,
-            proactive=False,
-        )
-        can_try_engram = want_tts and (engram_online_hint is not False) and (not self.engram.is_circuit_open)
-        if can_try_engram:
-            tts_res = self.voice_relay.speak(
-                text=safe_reply[:500],
-                lang="auto",
-                play_audio=eff_play_audio,
-                emit_hud=True,
-                emotion_hint=emotion,
+            want_tts, eff_play_audio, reason = self._resolve_tts_policy(
+                explicit_play_audio=explicit_play_audio,
                 focus_state=focus_state,
                 proactive=False,
             )
-            tts_failed = (
-                bool(tts_res.get("offline_degraded"))
-                or str(tts_res.get("status", "")).lower() in ("offline_degraded", "error", "suppressed")
-            )
-            if not tts_failed:
-                return {
-                    "tts_spoken": True,
-                    "play_audio": eff_play_audio,
-                    "mode": "engram_tts",
-                    "reason": reason,
-                    "tts_result": tts_res,
-                }
-            reason = "engram_offline_fallback"
+            can_try_engram = want_tts and (engram_online_hint is not False) and (not self.engram.is_circuit_open)
+            if can_try_engram:
+                tts_res = self.voice_relay.speak(
+                    text=safe_reply[:500],
+                    lang="auto",
+                    play_audio=eff_play_audio,
+                    emit_hud=True,
+                    emotion_hint=emotion,
+                    focus_state=focus_state,
+                    proactive=False,
+                )
+                tts_failed = (
+                    bool(tts_res.get("offline_degraded"))
+                    or str(tts_res.get("status", "")).lower() in ("offline_degraded", "error", "suppressed")
+                )
+                if not tts_failed:
+                    return {
+                        "tts_spoken": True,
+                        "play_audio": eff_play_audio,
+                        "mode": "engram_tts",
+                        "reason": reason,
+                        "tts_result": tts_res,
+                    }
+                reason = "engram_offline_fallback"
 
-        chunk = self._emit_silent_lipsync_chunk(safe_reply, emotion=emotion, reason=reason)
-        return {
-            "tts_spoken": False,
-            "play_audio": False,
-            "mode": "silent_lipsync",
-            "reason": reason,
-            "audio_meta": chunk["audio_meta"],
-        }
+            chunk = self._emit_silent_lipsync_chunk(safe_reply, emotion=emotion, reason=reason)
+            return {
+                "tts_spoken": False,
+                "play_audio": False,
+                "mode": "silent_lipsync",
+                "reason": reason,
+                "audio_meta": chunk["audio_meta"],
+            }
+        finally:
+            self.embodied_state.clear_state(expected_state="speaking", detail="reply_done")
 
     def stop_voice_speech(
         self,
@@ -1935,8 +2020,364 @@ class ReverieDaemon:
             "avatar_catalog": catalog,
         }
 
+    @staticmethod
+    def _parse_forget_activity_chat_intent(text: str) -> dict[str, Any] | None:
+        """Detect natural JA/EN requests to forget recent activity / game logs."""
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        low = raw.lower()
+        has_verb = any(
+            k in low
+            for k in (
+                "忘れて",
+                "忘却",
+                "消して",
+                "削除",
+                "クリア",
+                "リセット",
+                "forget",
+                "clear",
+                "delete",
+                "wipe",
+                "erase",
+            )
+        )
+        has_target = any(
+            k in low
+            for k in (
+                "行動ログ",
+                "行動履歴",
+                "活動ログ",
+                "活動履歴",
+                "作業履歴",
+                "ゲーム履歴",
+                "ゲームログ",
+                "activity log",
+                "activity history",
+                "game history",
+                "activity records",
+            )
+        )
+        if not (has_verb and has_target):
+            return None
+
+        hours: float | None = 24.0
+        if any(k in low for k in ("全期間", "全部", "すべて", "全て", "all history", "all activity", "everything")):
+            hours = None
+        elif any(k in low for k in ("1時間", "１時間", "1h", "last hour", "past hour")):
+            hours = 1.0
+        elif any(k in low for k in ("1週間", "今週", "7日", "7d", "last week")):
+            hours = 168.0
+        elif any(k in low for k in ("昨日", "48時間", "48h", "2日")):
+            hours = 48.0
+
+        pc_target: str | None = None
+        if any(k in low for k in ("デスクトップ", "desktop")):
+            pc_target = "desktop"
+        elif any(k in low for k in ("ubuntu", "ウブントゥ", "linux")):
+            pc_target = "ubuntu"
+        elif any(k in low for k in ("ノートpc", "ノート", "notebook", "laptop")):
+            pc_target = "notebook"
+
+        include_chat = any(k in low for k in ("会話も", "チャットも", "対話も", "including chat", "with chat"))
+        return {
+            "hours": hours,
+            "pc_target": pc_target,
+            "include_chat_turns": include_chat,
+        }
+
+    @staticmethod
+    def _parse_daily_digest_chat_intent(text: str) -> dict[str, Any] | None:
+        """Detect JA/EN temporal / recap / recent self-study summary questions."""
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        low = raw.lower()
+        triggers = (
+            "今日のふりかえり",
+            "今日の振り返り",
+            "日次ふりかえり",
+            "日次振り返り",
+            "ふりかえり",
+            "振り返り",
+            "今日何してた",
+            "今日何をしてた",
+            "今日なにをしてた",
+            "今日なにしてた",
+            "今日やったこと",
+            "今日の作業",
+            "今日の活動",
+            "今日の学習",
+            "最近どんなファイルを学習",
+            "最近何を学習",
+            "最近なにを学習",
+            "最近の学習",
+            "最近何してた",
+            "昨日から",
+            "デスクトップpcで何してた",
+            "デスクトップで何してた",
+            "ubuntuで何してた",
+            "daily digest",
+            "daily recap",
+            "recap today",
+            "what did i work on",
+            "what did i do today",
+            "what have i been working on",
+            "what did you learn recently",
+            "recent self-study",
+            "today's summary",
+            "todays summary",
+        )
+        if not any(k in low for k in triggers):
+            return None
+
+        hours = 24.0
+        if any(k in low for k in ("1時間", "１時間", "直近1h", "past hour", "last hour")):
+            hours = 1.0
+        elif any(k in low for k in ("昨日", "48時間", "yesterday", "2日")):
+            hours = 48.0
+        elif any(k in low for k in ("今週", "最近", "7日", "this week", "recently", "past week")):
+            hours = 168.0
+
+        pc_target: str | None = None
+        if any(k in low for k in ("デスクトップ", "desktop")):
+            pc_target = "desktop"
+        elif any(k in low for k in ("ubuntu", "ウブントゥ", "linux")):
+            pc_target = "ubuntu"
+        elif any(k in low for k in ("ノートpc", "ノート側", "notebook", "laptop")):
+            pc_target = "notebook"
+
+        return {"hours": hours, "pc_target": pc_target}
+
+    @staticmethod
+    def _build_history_window(
+        recent_turns: list[dict[str, Any]],
+        *,
+        max_chars: int = 450,
+        max_messages: int = 6,
+    ) -> tuple[list[dict[str, str]], int]:
+        """Build a <= 450-char sliding window of recent scrubbed chat turns (newest-first fit, chronological output)."""
+        if not recent_turns or max_chars <= 0 or max_messages <= 0:
+            return [], 0
+        picked_rev: list[dict[str, str]] = []
+        used = 0
+        per_msg_cap = 140
+        for turn in reversed(recent_turns):
+            if len(picked_rev) >= max_messages:
+                break
+            role = str(turn.get("role") or "").strip().lower()
+            if role not in ("user", "assistant"):
+                continue
+            content = scrub_sensitive_text(str(turn.get("content") or "").strip())
+            if not content:
+                continue
+            content = " ".join(content.split())
+            if len(content) > per_msg_cap:
+                content = content[: per_msg_cap - 1].rstrip() + "…"
+            if used + len(content) > max_chars:
+                remain = max_chars - used
+                if remain >= 36 and len(picked_rev) < 2:
+                    content = content[: remain - 1].rstrip() + "…"
+                else:
+                    break
+            picked_rev.append({"role": role, "content": content})
+            used += len(content)
+        picked_rev.reverse()
+        return picked_rev, used
+
+    def handle_daily_digest(
+        self,
+        body: dict[str, Any],
+        *,
+        question_text: str | None = None,
+        record_turn: bool = False,
+    ) -> dict[str, Any]:
+        """Generate (and optionally narrate / crystallize) a multi-PC + self-study daily digest."""
+        raw_hours = body.get("hours", 24.0)
+        if isinstance(raw_hours, bool) or not isinstance(raw_hours, (int, float)):
+            raise ValueError("'hours' must be a finite positive number.")
+        hours = float(raw_hours)
+        if not math.isfinite(hours) or hours <= 0.0:
+            raise ValueError("'hours' must be a finite positive number.")
+
+        raw_pc = body.get("pc_target")
+        pc_target = str(raw_pc).strip().lower() if isinstance(raw_pc, str) and raw_pc.strip() else None
+        ui_lang = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        norm_lang = "ja" if ui_lang.strip().lower().startswith("ja") else "en"
+        narrate = bool(body.get("narrate", True))
+        crystallize = bool(body.get("crystallize", False))
+        explicit_play_audio: bool | None = (
+            bool(body["play_audio"]) if ("play_audio" in body and body.get("play_audio") is not None) else None
+        )
+        focus_state = self.fsm.current_state
+
+        digest = self.daily_digest.build_daily_digest(
+            hours=hours,
+            pc_target=pc_target,
+            lang=norm_lang,
+        )
+
+        crystallize_result: dict[str, Any] | None = None
+        if crystallize:
+            with self.embodied_state.scoped("consolidating", detail="daily_digest"):
+                crystallize_result = self.daily_digest.crystallize_daily_digest(
+                    hours=hours,
+                    pc_target=pc_target,
+                    lang=norm_lang,
+                    digest=digest,
+                )
+
+        reply = str(digest.get("narrative_summary") or "")
+        engram_online = False
+        if narrate and not self.engram.is_circuit_open:
+            prompt_block = str(digest.get("prompt_digest_block") or "")
+            if norm_lang == "ja":
+                sys_msg = (
+                    "あなたはユーザーの傍らに常駐する温かく簡潔な相棒パートナー AI（Reverie）です。"
+                    "以下の実測ダイジェストデータのみを根拠に、具体的な件数・ジャンル・各PCでの活動を交えて"
+                    "自然な会話調（3〜4文）で温かくふりかえりを伝えてください。データにない事実は創作しないでください。\n"
+                    f"{prompt_block}"
+                )
+                user_msg = scrub_sensitive_text(question_text) if question_text else "今日のふりかえりを教えて。"
+            else:
+                sys_msg = (
+                    "You are Reverie, a warm and concise resident partner AI. "
+                    "Based strictly on the factual digest block below, give a friendly 3-4 sentence recap "
+                    "citing real counts, genres, and multi-PC activities without fabricating details.\n"
+                    f"{prompt_block}"
+                )
+                user_msg = scrub_sensitive_text(question_text) if question_text else "Give me my daily digest recap."
+            engram_resp = self.engram.chat_completions(
+                messages=[
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": user_msg},
+                ],
+                priority="p1",
+                max_new_tokens=180,
+                ek_allow_upstream=False,
+            )
+            engram_online = not bool(engram_resp.get("offline_degraded"))
+            if engram_online:
+                choices = engram_resp.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    llm_reply = str((choices[0].get("message") or {}).get("content") or "").strip()
+                    if llm_reply:
+                        reply = scrub_sensitive_text(llm_reply)
+
+        rep_shards = list((digest.get("self_study_growth") or {}).get("representative_shards") or [])
+        if record_turn:
+            decision = self.privacy.check_probe(self.probe)
+            if not decision.blocked:
+                self.db.record_chat_turn(
+                    role="user",
+                    content=scrub_sensitive_text(question_text or "今日のふりかえり"),
+                    emotion="neutral",
+                    active_project=self.active_project,
+                )
+                self.db.record_chat_turn(
+                    role="assistant",
+                    content=scrub_sensitive_text(reply),
+                    emotion="warm",
+                    active_project=self.active_project,
+                    referenced_mods=rep_shards[:4],
+                )
+
+        tts_meta: dict[str, Any] | None = None
+        if narrate:
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="warm",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
+                extra_partner_payload={
+                    "route": "daily_digest",
+                    "recalled_shards": rep_shards[:4],
+                },
+                engram_online_hint=engram_online,
+            )
+
+        res: dict[str, Any] = {
+            "status": "ok",
+            "route": "daily_digest",
+            "reply": reply,
+            "emotion": "warm",
+            "engram_online": engram_online,
+            "digest": digest,
+            "tts": tts_meta,
+            "memory_context": {
+                "recalled_shards": rep_shards[:4],
+                "recalled_hit_count": len(rep_shards[:4]),
+                "used_activity_digest": True,
+                "history_turns_used": 0,
+                "expanded_query_used": False,
+            },
+        }
+        if crystallize_result is not None:
+            res["crystallize_result"] = crystallize_result
+            if crystallize_result.get("status") == "frozen_disk_floor":
+                res["storage_freeze_active"] = True
+        return res
+
+    def handle_research_query(self, body: dict[str, Any]) -> dict[str, Any]:
+        """POST /v1/research/query: SSRF 防御付き URL/Web/ローカルコード・17k 記憶横断リサーチ。"""
+        query = str(body.get("query") or body.get("text") or "").strip()
+        raw_urls = body.get("urls")
+        urls = [str(u).strip() for u in raw_urls if str(u).strip()] if isinstance(raw_urls, list) else None
+        if not query and not urls:
+            raise ValueError("Missing required field 'query' or 'urls'.")
+        allow_web = body.get("allow_web")
+        if allow_web is not None:
+            allow_web = bool(allow_web)
+        ui_lang = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        max_chars = int(body.get("max_block_chars") or 1400)
+
+        self.embodied_state.set_state("searching", detail="research_api", force=True)
+        try:
+            bundle = self.research_engine.research(
+                query or " ".join(urls or []),
+                urls=urls,
+                allow_web=allow_web,
+                active_project=self.active_project,
+                lang=ui_lang,
+                max_block_chars=max_chars,
+            )
+            summary = ResearchEngine.synthesize_offline_answer(bundle, lang=ui_lang)
+            ctx = bundle.to_context_dict()
+            self.research_engine.record_result(
+                query=query or " ".join(urls or []),
+                summary=summary,
+                mode=bundle.mode,
+                sources=ctx["sources"],
+            )
+            if bundle.items:
+                self.embodied_state.set_state("eureka", detail="research_ready", force=True)
+            else:
+                self.embodied_state.clear_state(expected_state="searching")
+            return {
+                "status": "ok",
+                "query": bundle.query,
+                "mode": bundle.mode,
+                "research_context": ctx,
+                "evidence_block": bundle.evidence_block,
+                "summary": summary,
+            }
+        except Exception:
+            self.embodied_state.clear_state(expected_state="searching")
+            raise
+
     def handle_chat(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Smart chat dispatcher: verbal unlock -> glossary -> self-study -> screen query -> partner chat."""
+        """Smart chat dispatcher with embodied_state lifecycle protection."""
+        self.embodied_state.set_state("listening", detail="chat_input", force=True)
+        try:
+            return self._handle_chat_inner(body)
+        finally:
+            self.embodied_state.clear_state(expected_state="listening")
+            self.embodied_state.clear_state(expected_state="searching")
+            self.embodied_state.clear_state(expected_state="thinking")
+
+    def _handle_chat_inner(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Smart chat dispatcher: verbal unlock -> glossary -> commitments -> research -> partner chat."""
         text = str(body.get("text") or body.get("message") or "").strip()
         if not text:
             raise ValueError("Missing required field 'text'.")
@@ -2083,6 +2524,131 @@ class ReverieDaemon:
                 explicit_play_audio=explicit_play_audio,
             )
 
+        # 2.7 Conversational Right-to-Forget for activity logs
+        forget_act_intent = self._parse_forget_activity_chat_intent(text)
+        if forget_act_intent is not None:
+            del_res = self.db.delete_activity_window(
+                hours=forget_act_intent.get("hours"),
+                pc_target=forget_act_intent.get("pc_target"),
+                include_chat_turns=bool(forget_act_intent.get("include_chat_turns", False)),
+            )
+            self.event_bus.publish(
+                "self_study_updated",
+                {"action": "forget_activity", "result": del_res},
+            )
+            ui_lang_fa = str(load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+            tot_del = int(del_res.get("total_deleted") or 0)
+            pc_lbl = str(forget_act_intent.get("pc_target") or "")
+            if ui_lang_fa.startswith("ja"):
+                scope_part = f"（対象PC: {pc_lbl}）" if pc_lbl else ""
+                reply = f"了解、指定範囲の行動ログを {tot_del} 件すっかり忘却しておいたよ{scope_part}。"
+            else:
+                scope_part = f" ({pc_lbl})" if pc_lbl else ""
+                reply = f"Done — I forgot {tot_del} activity log entries{scope_part}."
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="gentle",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
+            )
+            return {
+                "status": "ok",
+                "route": "forget_activity",
+                "reply": reply,
+                "emotion": "gentle",
+                "tts": tts_meta,
+                "forget_result": del_res,
+            }
+
+        # 2.8 Conversational Daily Digest / temporal recap questions
+        digest_intent = self._parse_daily_digest_chat_intent(text)
+        if digest_intent is not None:
+            return self.handle_daily_digest(
+                {
+                    "hours": digest_intent.get("hours", 24.0),
+                    "pc_target": digest_intent.get("pc_target"),
+                    "lang": body.get("lang"),
+                    "narrate": True,
+                    "crystallize": False,
+                    "play_audio": explicit_play_audio,
+                },
+                question_text=text,
+                record_turn=True,
+            )
+
+        # 2.85 Save last research result to research note via ApprovedActionRunner
+        if is_save_last_research_intent(text):
+            last_res = self.research_engine.get_last_result()
+            ui_lang_sr = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+            if last_res is None:
+                reply = (
+                    "まだ直近の調査結果がないみたい。先に調べたいテーマや URL を教えてね！"
+                    if ui_lang_sr.startswith("ja")
+                    else "There is no recent research result to save yet. Ask me to research a topic or URL first!"
+                )
+                tts_meta = self._dispatch_partner_reply_speech(
+                    reply, emotion="curious", focus_state=focus_state, explicit_play_audio=explicit_play_audio
+                )
+                return {"status": "ok", "route": "research_save_empty", "reply": reply, "emotion": "curious", "tts": tts_meta}
+            slug = f"research_{int(time.time())}"
+            proposal = self.action_runner.propose_action(
+                action_kind="save_research_note",
+                params={
+                    "slug": slug,
+                    "title": last_res.get("query") or "Research Note",
+                    "content": last_res.get("summary") or "",
+                },
+                target_summary=f"調査ノート保存: {str(last_res.get('query') or '')[:80]}",
+            )
+            self.embodied_state.set_state("eureka", detail="note_proposed", force=True)
+            reply = (
+                f"了解！直近の調査結果（『{last_res.get('query', '')[:40]}』）をノートに保存する提案を用意したよ。承認ボタンで保存できるよ！"
+                if ui_lang_sr.startswith("ja")
+                else f'Prepared a save-note proposal for your last research ("{last_res.get("query", "")[:40]}"). Approve to save!'
+            )
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply, emotion="cheerful", focus_state=focus_state, explicit_play_audio=explicit_play_audio
+            )
+            return {
+                "status": "ok",
+                "route": "research_save_proposed",
+                "reply": reply,
+                "emotion": "cheerful",
+                "proposal": proposal,
+                "last_research": last_res,
+                "tts": tts_meta,
+            }
+
+        # 2.9 Secretary Commitments & Reminders natural-language intent (JA/EN, < 1 ms)
+        ui_lang_cmt = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        cmt_res = self.commitments.handle_chat_intent(
+            text,
+            active_project=self.active_project,
+            lang=ui_lang_cmt,
+        )
+        if cmt_res is not None:
+            hint_st = str(cmt_res.get("embodied_state_hint") or "eureka")
+            if hint_st != "idle_relax":
+                self.embodied_state.set_state(hint_st, detail=f"commitment_{cmt_res.get('action', 'ok')}", force=True)
+            reply = str(cmt_res.get("reply") or "")
+            emo = str(cmt_res.get("emotion") or "cheerful")
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion=emo,
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
+            )
+            return {
+                "status": "ok",
+                "route": "commitment",
+                "action": cmt_res.get("action"),
+                "commitment": cmt_res.get("commitment"),
+                "commitments": cmt_res.get("commitments"),
+                "reply": reply,
+                "emotion": emo,
+                "tts": tts_meta,
+            }
+
         # 3. Spatial screen query intent
         screen_intent = parse_screen_query_intent(text)
         if screen_intent.get("is_screen_query"):
@@ -2134,7 +2700,7 @@ class ReverieDaemon:
                 play_audio=play_audio,
             )
 
-        # 4. Progress-aware partner chat (optional stream_tts)
+        # 4. Progress-aware partner chat (3-layer memory budget <= 1,600 chars + multi-turn continuity)
         decision = self.privacy.check_probe(self.probe)
         if not decision.blocked:
             self.presence.record_engagement(
@@ -2152,9 +2718,37 @@ class ReverieDaemon:
         text_low = text.lower()
         mesh_query = any(k in text_low for k in _MESH_STATUS_KEYWORDS)
         mesh_line = self.multi_pc_mesh.mesh_summary()
+
+        # Layer C (<= 450 chars): Recent 30-min multi-turn chat sliding window
+        recent_turns = self.db.get_recent_chat_turns_within(within_sec=1800.0, limit=8)
+        history_messages, history_chars = self._build_history_window(
+            recent_turns,
+            max_chars=450,
+            max_messages=6,
+        )
+
+        # Layer B (<= 350 chars): Recent multi-PC activity, episodes & confirmed habits snapshot
+        activity_snapshot = self.daily_digest.build_compact_activity_snapshot(
+            hours=6.0,
+            max_chars=350,
+            lang=ui_lang,
+        )
+
+        # Layer A (<= 950 chars, total A+B+C <= 1,600 chars): Recency + active-project + diversity + follow-up recall
+        research_intent = detect_research_intent(text)
+        explicit_urls = body.get("urls") if isinstance(body.get("urls"), list) else None
+        needs_quick_research = bool(research_intent.get("needs_research") or explicit_urls or body.get("allow_web") is True)
+        self.embodied_state.set_state(
+            "searching",
+            detail="web+corpus" if needs_quick_research else "corpus_recall",
+            force=True,
+        )
+        recent_project_tags = self.db.list_recent_active_project_tags(hours=24.0, limit=8)
         recall_res = self.corpus_recall.recall(
             text,
             active_project=self.active_project,
+            recent_project_tags=recent_project_tags,
+            recent_chat_turns=recent_turns,
             limit=4,
             lang=ui_lang,
         )
@@ -2166,11 +2760,48 @@ class ReverieDaemon:
             mid = str(h.get("mod_id") or "")
             if mid and mid not in recalled_shards:
                 recalled_shards.append(mid)
+        recall_budget = max(200, min(950, 1600 - history_chars - len(activity_snapshot)))
         recall_snippet = (
-            self.corpus_recall.format_recall_context(recalled_hits, max_chars=1200)
+            self.corpus_recall.format_recall_context(recalled_hits, max_chars=recall_budget)
             if recalled_hits
             else ""
         )
+        # Hard guard: total injected memory across Layers A + B + C <= 1,600 chars
+        total_mem_budget = 1600
+        if len(recall_snippet) + len(activity_snapshot) + history_chars > total_mem_budget:
+            avail_recall = max(0, total_mem_budget - len(activity_snapshot) - history_chars)
+            if len(recall_snippet) > avail_recall:
+                recall_snippet = (
+                    (recall_snippet[: avail_recall - 1].rstrip() + "…") if avail_recall > 20 else ""
+                )
+        if len(recall_snippet) + len(activity_snapshot) + history_chars > total_mem_budget:
+            avail_act = max(0, total_mem_budget - len(recall_snippet) - history_chars)
+            if len(activity_snapshot) > avail_act:
+                activity_snapshot = (
+                    (activity_snapshot[: avail_act - 1].rstrip() + "…") if avail_act > 20 else ""
+                )
+        injected_chars = len(recall_snippet) + len(activity_snapshot) + history_chars
+
+        # Step 3.2: Quick URL / Web + Local cross-source research when requested
+        research_bundle: Any = None
+        research_context: dict[str, Any] = {
+            "used": False,
+            "mode": "local_only",
+            "source_count": 0,
+            "sources": [],
+            "blocked_urls": [],
+        }
+        if needs_quick_research:
+            research_bundle = self.research_engine.research(
+                text,
+                urls=[str(u) for u in explicit_urls] if explicit_urls else None,
+                allow_web=body.get("allow_web"),
+                active_project=self.active_project,
+                lang=ui_lang,
+                max_block_chars=1400,
+            )
+            research_context = research_bundle.to_context_dict()
+
         context_line = f"Active project: {self.active_project or 'none'}, focus_state: {focus_state}, presence_mode: {self.policy.presence_mode}."
         system_content = (
             "あなたはユーザーの傍らに常駐する温かく簡潔な相棒パートナー AI（Reverie）です。"
@@ -2178,14 +2809,26 @@ class ReverieDaemon:
         )
         if mesh_line:
             system_content += f"\n自宅 LAN マルチ PC 稼働状況: {mesh_line}"
+        if activity_snapshot:
+            system_content += f"\n[直近マルチPC活動・習慣]\n{activity_snapshot}"
         if recall_snippet:
             system_content += f"\n[想起されたローカル/SSH学習知識]\n{recall_snippet}"
+        if research_bundle is not None and research_bundle.evidence_block:
+            system_content += (
+                "\n[横断リサーチ根拠（出典番号 [S1] 等を活かして正確に要約・回答すること）]\n"
+                f"{research_bundle.evidence_block}"
+            )
         if job_snippet:
             system_content += f"\n現在の裏ジョブ状況:\n{job_snippet}"
-        messages = [
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": scrub_sensitive_text(text)},
-        ]
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
+        messages.extend(history_messages)
+        messages.append({"role": "user", "content": scrub_sensitive_text(text)})
+
+        self.embodied_state.set_state(
+            "thinking",
+            detail="research_synth" if needs_quick_research else "npu_inference",
+            force=True,
+        )
 
         stream_tts = bool(body.get("stream_tts", False))
         speak_result: dict[str, Any] | None = None
@@ -2246,7 +2889,9 @@ class ReverieDaemon:
                     reply = str(msg.get("content") or "").strip()
 
         if not reply:
-            if recalled_hits:
+            if research_bundle is not None and (research_bundle.items or research_bundle.blocked_urls):
+                reply = ResearchEngine.synthesize_offline_answer(research_bundle, lang=ui_lang)
+            elif recalled_hits:
                 reply = self.corpus_recall.synthesize_offline_answer(
                     text,
                     recalled_hits,
@@ -2265,6 +2910,17 @@ class ReverieDaemon:
             else:
                 proj_part = f"（{self.active_project} 作業中）" if self.active_project else ""
                 reply = f"受け取ったよ{proj_part}。今は :18080 エンジンがオフライン縮退モードだから、接続できたらすぐ本調子で答えるね。"
+
+        if research_bundle is not None:
+            self.research_engine.record_result(
+                query=text,
+                summary=reply,
+                mode=research_bundle.mode,
+                sources=research_context["sources"],
+            )
+
+        if research_context["used"] or recalled_hits or engram_online:
+            self.embodied_state.set_state("eureka", detail="answer_ready", force=True)
 
         recalled_mods = list((engram_resp.get("ek_meta") or {}).get("auto_recalled_mods") or [])
         for sh_id in recalled_shards:
@@ -2309,6 +2965,15 @@ class ReverieDaemon:
             "engram_online": engram_online,
             "recalled_shards": recalled_shards,
             "recalled_hits": recalled_hits,
+            "research_context": research_context,
+            "memory_context": {
+                "recalled_shards": recalled_shards,
+                "recalled_hit_count": len(recalled_hits),
+                "used_activity_digest": bool(activity_snapshot),
+                "history_turns_used": len(history_messages),
+                "expanded_query_used": bool(recall_res.get("expanded_query_used", False)),
+                "injected_chars": injected_chars,
+            },
             "ek_meta": engram_resp.get("ek_meta") if isinstance(engram_resp, dict) else None,
         }
         if stream_tts:
@@ -2644,10 +3309,35 @@ class ReverieDaemon:
                         res = daemon.corpus_recall.recall(
                             q_text,
                             active_project=daemon.active_project,
+                            recent_project_tags=daemon.db.list_recent_active_project_tags(hours=24.0, limit=8),
+                            recent_chat_turns=daemon.db.get_recent_chat_turns_within(within_sec=1800.0, limit=8),
                             genre=genre_f,
                             root_slug=root_f,
                             limit=lim,
                             lang=ui_lang,
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/memory/daily_digest":
+                        raw_h = (query.get("hours") or ["24"])[0]
+                        try:
+                            h_val = float(raw_h)
+                        except (TypeError, ValueError):
+                            h_val = 24.0
+                        if not math.isfinite(h_val) or h_val <= 0.0:
+                            h_val = 24.0
+                        pc_f = (query.get("pc_target") or [None])[0]
+                        lang_f = (query.get("lang") or [None])[0]
+                        eff_lang = (
+                            str(lang_f).strip()
+                            if isinstance(lang_f, str) and lang_f.strip()
+                            else str(load_ui_prefs(daemon.config.runtime_dir).get("lang") or "ja")
+                        )
+                        res = daemon.daily_digest.build_daily_digest(
+                            hours=h_val,
+                            pc_target=pc_f if isinstance(pc_f, str) and pc_f.strip() else None,
+                            lang=eff_lang,
                         )
                         self._send_json(HTTPStatus.OK, res)
                         return
@@ -2731,6 +3421,34 @@ class ReverieDaemon:
                                     limit=limit,
                                     include_pending_tokens=bool(include_tokens),
                                 ),
+                            },
+                        )
+                        return
+
+                    if path == "/v1/avatar/embodied_state":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "embodied_state": daemon.embodied_state.get_state(),
+                            },
+                        )
+                        return
+
+                    if path == "/v1/commitments":
+                        st_q = str((query.get("status") or ["open"])[0]).strip().lower()
+                        try:
+                            lim_q = int((query.get("limit") or ["30"])[0])
+                        except ValueError:
+                            lim_q = 30
+                        items = daemon.commitments.list(status=st_q, limit=lim_q)
+                        open_cnt = len(items) if st_q == "open" else len(daemon.commitments.list(status="open", limit=200))
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "commitments": items,
+                                "open_count": open_cnt,
                             },
                         )
                         return
@@ -3307,6 +4025,45 @@ class ReverieDaemon:
                         )
                         return
 
+                    if path == "/v1/memory/daily_digest":
+                        res = daemon.handle_daily_digest(body, record_turn=False)
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/memory/forget_activity":
+                        raw_h = body.get("hours", 24.0)
+                        if body.get("all") is True or raw_h is None:
+                            h_val: float | None = None
+                        else:
+                            if isinstance(raw_h, bool) or not isinstance(raw_h, (int, float)):
+                                raise ValueError("'hours' must be a positive number or null.")
+                            h_val = float(raw_h)
+                            if not math.isfinite(h_val) or h_val <= 0.0:
+                                raise ValueError("'hours' must be a positive number or null.")
+                        raw_pc = body.get("pc_target")
+                        pc_t = str(raw_pc).strip().lower() if isinstance(raw_pc, str) and raw_pc.strip() else None
+                        inc_chat = bool(body.get("include_chat_turns", False))
+                        del_res = daemon.db.delete_activity_window(
+                            hours=h_val,
+                            pc_target=pc_t,
+                            include_chat_turns=inc_chat,
+                        )
+                        daemon.event_bus.publish(
+                            "self_study_updated",
+                            {"action": "forget_activity", "result": del_res},
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "hours": h_val,
+                                "pc_target": pc_t,
+                                "include_chat_turns": inc_chat,
+                                **del_res,
+                            },
+                        )
+                        return
+
                     if path == "/v1/memory/preferences/forget":
                         if body.get("clear_all") is True:
                             res = daemon.preference_profiler.forget_all_preferences(
@@ -3628,6 +4385,41 @@ class ReverieDaemon:
                         self._send_json(HTTPStatus.OK, res)
                         return
 
+                    if path == "/v1/research/query":
+                        res = daemon.handle_research_query(body)
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/commitments":
+                        title = str(body.get("title") or "").strip()
+                        if not title:
+                            raise ValueError("Missing required field 'title'.")
+                        rec = daemon.commitments.create(
+                            title=title,
+                            detail=str(body.get("detail") or ""),
+                            priority=str(body.get("priority") or "normal"),
+                            due_at=body.get("due_at"),
+                            remind_at=body.get("remind_at"),
+                            trigger_mode=body.get("trigger_mode"),
+                            project_tag=str(body.get("project_tag") or daemon.active_project or ""),
+                            source=str(body.get("source") or "api"),
+                        )
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "commitment": rec})
+                        return
+
+                    if path == "/v1/commitments/update":
+                        cid = str(body.get("commitment_id") or "").strip()
+                        act = str(body.get("action") or "").strip().lower()
+                        if not cid or not act:
+                            raise ValueError("Missing required field 'commitment_id' or 'action'.")
+                        snooze_m = float(body.get("snooze_minutes") or 30.0)
+                        res = daemon.commitments.update(cid, act, snooze_minutes=snooze_m)
+                        if res.get("status") == "not_found":
+                            self._send_json(HTTPStatus.NOT_FOUND, res)
+                            return
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
                     if path == "/v1/senses/watch_log":
                         action = str(body.get("action") or "register").strip().lower()
                         if action == "scan":
@@ -3673,7 +4465,7 @@ class ReverieDaemon:
                         HTTPStatus.NOT_FOUND,
                         {"error": "not_found", "path": path},
                     )
-                except ActionSecurityViolationError as exc:
+                except (ActionSecurityViolationError, SSRFBlockedError) as exc:
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
                         {"error": "action_security_violation", "message": str(exc)},
