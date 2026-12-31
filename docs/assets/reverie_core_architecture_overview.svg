@@ -40,7 +40,7 @@
   <text x="60" y="78" fill="#94A3B8" font-size="13.5">Zero-Overhead Resident Companion AI (:18090)   ·   stdlib + psutil Only   ·   Paired with engram-kernel-ai (:18080)</text>
 
   <rect x="1020" y="35" width="204" height="48" rx="9" fill="#0F172A" stroke="#38BDF8" stroke-width="1.2"/>
-  <text x="1122" y="55" fill="#7DD3FC" font-size="13" font-weight="700" text-anchor="middle">v0.10.0  ·  Apache-2.0</text>
+  <text x="1122" y="55" fill="#7DD3FC" font-size="13" font-weight="700" text-anchor="middle">v0.11.0  ·  Apache-2.0</text>
   <text x="1122" y="74" fill="#CBD5E1" font-size="12" text-anchor="middle">27 MB Core  ·  0 MB Closed GUI</text>
 
   <!-- ======================================================================= -->

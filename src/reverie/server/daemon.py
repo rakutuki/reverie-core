@@ -50,6 +50,11 @@ from reverie.agency.research_engine import (
     detect_research_intent,
     is_save_last_research_intent,
 )
+from reverie.agency.stuck_assist import (
+    StuckDiagnosisEngine,
+    detect_stuck_chat_intent,
+    parse_resolution_report_intent,
+)
 from reverie.avatar.avatar_service import AvatarAssetSecurityError, AvatarService
 from reverie.avatar.embodied_state import EmbodiedStateController
 from reverie.avatar.lipsync_synth import synthesize_text_lipsync_50hz
@@ -62,6 +67,7 @@ from reverie.memory.daily_digest import DailyDigestEngine
 from reverie.memory.engram_client import EngramKernelClient
 from reverie.memory.episodes_db import EpisodesDB
 from reverie.memory.mod_governor import ModGovernanceViolationError, ModGovernor
+from reverie.memory.working_memory import WorkingMemoryScratchpad, is_save_last_finding_intent
 from reverie.memory.preference_profiler import PreferenceProfiler
 from reverie.memory.rom_corpus_learner import ReadOnlyCorpusLearner, scrub_text_and_home
 from reverie.memory.self_study_config import (
@@ -409,6 +415,16 @@ class ReverieDaemon:
             db=self.db,
             event_bus=self.event_bus,
         )
+        self.working_memory = WorkingMemoryScratchpad(
+            db=self.db,
+            telemetry=self.telemetry,
+        )
+        self.stuck_assist = StuckDiagnosisEngine(
+            config=config,
+            db=self.db,
+            corpus_recall=self.corpus_recall,
+            privacy=self.privacy,
+        )
         self.daily_digest = DailyDigestEngine(
             db=self.db,
             multi_pc_mesh=self.multi_pc_mesh,
@@ -465,6 +481,7 @@ class ReverieDaemon:
             action_runner=self.action_runner,
             research_engine=self.research_engine,
             embodied_state=self.embodied_state,
+            working_memory=self.working_memory,
             min_turn_gap_sec=config.callback_min_turn_gap_sec,
             play_audio=False,
         )
@@ -481,6 +498,11 @@ class ReverieDaemon:
         for lp in config.watched_log_paths:
             try:
                 self.log_watcher.register_log(lp, start_at_end=False)
+            except Exception:
+                pass
+        if self.policy.auto_discover_project_logs:
+            try:
+                self.log_watcher.discover_project_logs(max_logs=8, max_depth=2, start_at_end=True)
             except Exception:
                 pass
         self._tray_supervisor: Any = None
@@ -1208,32 +1230,129 @@ class ReverieDaemon:
         )
         return status
 
+    def _is_storage_frozen(self) -> bool:
+        """C ドライブ 100.0 GB 床凍結（STORAGE_FLOOR_FREEZE）状態を返す。"""
+        try:
+            snap = self.telemetry.sample()
+            return bool(getattr(snap, "storage_freeze_active", False))
+        except Exception:
+            return False
+
     def scan_watched_logs_now(
         self,
         *,
         app_exe: str | None = None,
         focus_state: str | None = None,
+        cooldown_sec: float = 300.0,
+        now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Scan watched build/test logs incrementally and propose Dual-Brain triage on errors."""
+        """Scan watched build/test logs incrementally, run < 25 ms stuck diagnosis, and emit presence-aware assistance."""
         errors = self.log_watcher.scan_incremental()
         if not errors:
-            return {"errors": [], "proposed_actions": [], "proposal": None}
+            return {"errors": [], "proposed_actions": [], "proposal": None, "diagnosis": None, "murmur": None}
 
         self._log_error_count += len(errors)
-        if self.policy.presence_mode in ("silent_observer_rom", "murmur_observer"):
-            return {"errors": errors, "proposed_actions": [], "proposal": None}
         first = errors[0]
         eff_focus = focus_state or self.fsm.current_state
         eff_exe = app_exe or self.probe.get_cached_window_snapshot().foreground_exe or "build"
+        ui_lang = str(load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
         snippet = scrub_sensitive_text(str(first.get("snippet") or ""))[:320]
         log_name = str(first.get("log_name") or "build.log")
 
+        # Always run < 25 ms deterministic 3-point local diagnosis & quietly update WorkingMemory
+        report = self.stuck_assist.diagnose_error(
+            first,
+            active_project=self.active_project,
+            lang=ui_lang,
+        )
+        report_dict = report.to_dict()
+        candidate_fix = (
+            str((report.past_resolution or {}).get("resolution_note") or "")
+            if isinstance(report.past_resolution, dict)
+            else ""
+        )
+        self.working_memory.set_last_error(
+            {
+                "fingerprint": report.fingerprint,
+                "error_kind": report.error_kind,
+                "summary": report.exception_line,
+                "exception_line": report.exception_line,
+                "file_hint": report.file_hint,
+                "line_no": report.line_no,
+                "log_name": log_name,
+                "candidate_fix": candidate_fix,
+                "repeat_count": report.repeat_count,
+                "is_repeated_stuck": report.is_repeated_stuck,
+            },
+            storage_frozen=self._is_storage_frozen(),
+        )
+
+        # strict_silence / silent_observer_rom / IMMERSIVE_LOCK (3D game): 0 audio & 0 popup interruptions
+        pmode = self.policy.presence_mode
+        if pmode in ("strict_silence", "silent_observer_rom") or eff_focus == IMMERSIVE_LOCK:
+            return {
+                "errors": errors,
+                "proposed_actions": [],
+                "proposal": None,
+                "diagnosis": report_dict,
+                "murmur": None,
+            }
+
+        # murmur_observer: audio 0 strictly, emit 1-line text-only stuck_hint murmur with per-fingerprint cooldown
+        if pmode == "murmur_observer":
+            emitted_murmur: dict[str, Any] | None = None
+            if self.stuck_assist.should_emit_proactive(
+                report.fingerprint, cooldown_sec=cooldown_sec, now_ts=now_ts
+            ):
+                self.stuck_assist.mark_proactive_emitted(report.fingerprint, now_ts=now_ts)
+                hint_text = self.stuck_assist.build_murmur_hint(report, lang=ui_lang)
+                emitted_murmur = {
+                    "murmur_id": f"stuck_{report.fingerprint}_{int(time.time() * 1000) % 100000}",
+                    "created_at": time.time(),
+                    "kind": "stuck_hint",
+                    "pc_target": "notebook",
+                    "inferred_genre": "dev",
+                    "inferred_activity": log_name,
+                    "murmur_text": hint_text,
+                    "play_audio": False,
+                    "text_only": True,
+                    "fingerprint": report.fingerprint,
+                    "has_past_resolution": report.past_resolution is not None,
+                    "storage_freeze_active": self._is_storage_frozen(),
+                }
+                self.event_bus.publish("ambient_murmur", emitted_murmur)
+                self.event_bus.publish(
+                    "stuck_diagnosis_ready",
+                    {
+                        "fingerprint": report.fingerprint,
+                        "error_kind": report.error_kind,
+                        "exception_line": report.exception_line,
+                        "file_hint": report.file_hint,
+                        "line_no": report.line_no,
+                        "log_name": log_name,
+                        "has_past_resolution": report.past_resolution is not None,
+                        "quick_advice": report.quick_advice_ja if ui_lang.startswith("ja") else report.quick_advice_en,
+                        "play_audio": False,
+                    },
+                )
+            return {
+                "errors": errors,
+                "proposed_actions": [],
+                "proposal": None,
+                "diagnosis": report_dict,
+                "murmur": emitted_murmur,
+            }
+
+        # companion_chat / adaptive_learned (non-game)
         proposed_actions: list[dict[str, Any]] = []
         try:
             act = self.action_runner.propose_action(
                 action_kind="enqueue_background_task",
                 params={
-                    "query": f"ビルド／テストログエラー ({log_name}, {first.get('pattern')}) の原因箇所を調査して対処案をまとめて: {snippet}",
+                    "query": (
+                        f"ビルド／テストログエラー ({log_name}, {first.get('pattern')}) の原因箇所を調査して対処案をまとめて: "
+                        f"{report.exception_line}\n{snippet}"
+                    ),
                     "job_kind": "log_diagnosis",
                     "active_project": self.active_project,
                 },
@@ -1244,37 +1363,65 @@ class ReverieDaemon:
             act = None
 
         emitted_proposal: dict[str, Any] | None = None
-        cand = ProposalCandidate(
-            proposal_id=f"logerr-{int(time.time() * 1000) % 1000000:06d}",
-            category="subtle_stuck_advice",
-            title=f"ビルドエラー検知 ({log_name})",
-            speech_text="ログにビルド／テストエラーが出ているみたい。裏ワーカーで原因箇所を洗っておこうか？",
-            emotion="curious",
-            utility=0.90,
-            confidence=0.90,
-            app_exe=eff_exe,
-            focus_state=eff_focus,
-            active_project=self.active_project,
-            actions=[
-                {"id": "accept", "label": "裏で調査する"},
-                {"id": "snooze", "label": "あとで"},
-                {"id": "dismiss", "label": "大丈夫"},
-            ],
-        )
-        allowed, meta = self.presence.maybe_emit_proposal(cand)
-        if allowed:
-            emitted_proposal = cand.to_dict()
+        if self.stuck_assist.should_emit_proactive(
+            report.fingerprint, cooldown_sec=cooldown_sec, now_ts=now_ts
+        ):
+            self.stuck_assist.mark_proactive_emitted(report.fingerprint, now_ts=now_ts)
+            self.embodied_state.set_state("searching", detail="stuck_diagnosis", force=True)
+            self.embodied_state.set_state("eureka", detail="stuck_hint_ready", force=True)
+            speech_text = report.quick_advice_ja if ui_lang.startswith("ja") else report.quick_advice_en
+            cand = ProposalCandidate(
+                proposal_id=f"logerr-{int(time.time() * 1000) % 1000000:06d}",
+                category="subtle_stuck_advice",
+                title=f"エラー検知 ({log_name}: {report.error_kind})",
+                speech_text=speech_text,
+                emotion="curious",
+                utility=0.92 if report.past_resolution is not None else 0.90,
+                confidence=0.92 if report.past_resolution is not None else 0.90,
+                app_exe=eff_exe,
+                focus_state=eff_focus,
+                active_project=self.active_project,
+                actions=[
+                    {"id": "accept", "label": "裏で調査する"},
+                    {"id": "snooze", "label": "あとで"},
+                    {"id": "dismiss", "label": "大丈夫"},
+                ],
+            )
+            allowed, meta = self.presence.maybe_emit_proposal(cand)
+            if allowed:
+                emitted_proposal = cand.to_dict()
+                self.event_bus.publish(
+                    "ambient_proposal",
+                    {
+                        "proposal": emitted_proposal,
+                        "speech_text": cand.speech_text,
+                        "emotion": cand.emotion,
+                        "focus_state": eff_focus,
+                        "active_project": self.active_project,
+                        "actions": cand.actions,
+                        "proposed_action_id": act.get("action_id") if isinstance(act, dict) else None,
+                        "diagnosis": {
+                            "fingerprint": report.fingerprint,
+                            "file_hint": report.file_hint,
+                            "line_no": report.line_no,
+                            "has_past_resolution": report.past_resolution is not None,
+                        },
+                        "gate_meta": meta,
+                    },
+                )
             self.event_bus.publish(
-                "ambient_proposal",
+                "stuck_diagnosis_ready",
                 {
-                    "proposal": emitted_proposal,
-                    "speech_text": cand.speech_text,
-                    "emotion": cand.emotion,
-                    "focus_state": eff_focus,
-                    "active_project": self.active_project,
-                    "actions": cand.actions,
+                    "fingerprint": report.fingerprint,
+                    "error_kind": report.error_kind,
+                    "exception_line": report.exception_line,
+                    "file_hint": report.file_hint,
+                    "line_no": report.line_no,
+                    "log_name": log_name,
+                    "repeat_count": report.repeat_count,
+                    "has_past_resolution": report.past_resolution is not None,
+                    "quick_advice": speech_text,
                     "proposed_action_id": act.get("action_id") if isinstance(act, dict) else None,
-                    "gate_meta": meta,
                 },
             )
 
@@ -1285,6 +1432,10 @@ class ReverieDaemon:
                 "new_errors": len(errors),
                 "log_name": log_name,
                 "pattern": first.get("pattern"),
+                "fingerprint": report.fingerprint,
+                "exception_line": report.exception_line,
+                "file_hint": report.file_hint,
+                "line_no": report.line_no,
                 "snippet": snippet,
                 "emotion": "curious",
                 "proposed_action_id": act.get("action_id") if isinstance(act, dict) else None,
@@ -1294,6 +1445,8 @@ class ReverieDaemon:
             "errors": errors,
             "proposed_actions": proposed_actions,
             "proposal": emitted_proposal,
+            "diagnosis": report_dict,
+            "murmur": None,
         }
 
     def _classify_brain_link(self, engram_status: dict[str, Any] | None) -> dict[str, Any]:
@@ -1412,6 +1565,12 @@ class ReverieDaemon:
             "pending_proposals_count": len(self.presence.list_pending()),
             "open_commitments_count": len(self.commitments.list(status="open", limit=30)),
             "embodied_state": self.embodied_state.get_state(),
+            "working_memory": {
+                "active_slot_count": int(self.working_memory.snapshot().get("active_slot_count", 0)),
+                "active_constraints_count": int(self.working_memory.snapshot().get("active_constraints_count", 0)),
+                "has_error_context": bool(self.working_memory.snapshot().get("has_error_context", False)),
+                "working_topic": str((self.working_memory.get_focus_topic() or {}).get("topic") or ""),
+            },
             "sse_subscribers": self.event_bus.subscriber_count,
             "relay_running": self.voice_relay.is_running,
         }
@@ -2313,6 +2472,16 @@ class ReverieDaemon:
                 "expanded_query_used": False,
             },
         }
+        try:
+            self.working_memory.set_last_finding(
+                origin="daily_digest",
+                title=question_text or "Daily Digest",
+                summary=reply,
+                sources=rep_shards[:4],
+                storage_frozen=self._is_storage_frozen(),
+            )
+        except Exception:
+            pass
         if crystallize_result is not None:
             res["crystallize_result"] = crystallize_result
             if crystallize_result.get("status") == "frozen_disk_floor":
@@ -2349,6 +2518,18 @@ class ReverieDaemon:
                 summary=summary,
                 mode=bundle.mode,
                 sources=ctx["sources"],
+            )
+            self.working_memory.set_last_finding(
+                origin="research",
+                title=bundle.query or (query or "Research"),
+                summary=summary,
+                sources=ctx["sources"],
+                storage_frozen=self._is_storage_frozen(),
+            )
+            self.working_memory.set_focus_topic(
+                bundle.query or query,
+                active_project=self.active_project or "",
+                storage_frozen=self._is_storage_frozen(),
             )
             if bundle.items:
                 self.embodied_state.set_state("eureka", detail="research_ready", force=True)
@@ -2560,6 +2741,134 @@ class ReverieDaemon:
                 "forget_result": del_res,
             }
 
+        # 2.75 WorkingMemory cross-route handoff pre-check (< 1 ms)
+        ui_lang_wm = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        wm_ref = self.working_memory.resolve_working_reference(text)
+
+        # 2.76 Working context / constraint reset intent
+        reset_intent = wm_ref.get("reset_intent")
+        if isinstance(reset_intent, dict):
+            slot_target = str(reset_intent.get("slot") or "all")
+            clr_res = self.working_memory.clear(
+                slot_target,
+                storage_frozen=self._is_storage_frozen(),
+            )
+            self.event_bus.publish(
+                "working_context_updated",
+                {"action": "clear", "slot": slot_target, "snapshot": self.working_memory.snapshot()},
+            )
+            if ui_lang_wm.startswith("ja"):
+                reply = (
+                    "了解、短期の回答ルール（制約）を解除したよ！"
+                    if slot_target == "session_constraints"
+                    else "了解、現在の作業文脈（ワーキングメモリ）をすっきりリセットしたよ！"
+                )
+            else:
+                reply = (
+                    "Cleared your active session constraints!"
+                    if slot_target == "session_constraints"
+                    else "Cleared your active working memory context!"
+                )
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="gentle",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
+            )
+            return {
+                "status": "ok",
+                "route": "working_context_reset",
+                "slot": slot_target,
+                "clear_result": clr_res,
+                "reply": reply,
+                "emotion": "gentle",
+                "tts": tts_meta,
+            }
+
+        # 2.77 Short-term session constraint registration
+        constraint_intent = wm_ref.get("constraint_intent")
+        if isinstance(constraint_intent, dict):
+            c_str = str(constraint_intent.get("constraint") or "").strip()
+            if c_str:
+                active_constraints = self.working_memory.add_session_constraint(
+                    c_str,
+                    storage_frozen=self._is_storage_frozen(),
+                )
+                self.event_bus.publish(
+                    "working_context_updated",
+                    {"action": "constraint_added", "constraints": active_constraints},
+                )
+                if bool(constraint_intent.get("only_constraint", True)):
+                    reply = (
+                        f"わかったよ！しばらく『{c_str}』のルールで返答するね。（解除したい時は「制約を解除して」と言ってね）"
+                        if ui_lang_wm.startswith("ja")
+                        else f'Got it — I will follow "{c_str}" for this session. Say "clear constraints" anytime to reset.'
+                    )
+                    tts_meta = self._dispatch_partner_reply_speech(
+                        reply,
+                        emotion="cheerful",
+                        focus_state=focus_state,
+                        explicit_play_audio=explicit_play_audio,
+                    )
+                    return {
+                        "status": "ok",
+                        "route": "working_constraint_set",
+                        "constraints": active_constraints,
+                        "reply": reply,
+                        "emotion": "cheerful",
+                        "tts": tts_meta,
+                    }
+                residual = str(constraint_intent.get("residual_text") or "").strip()
+                if residual:
+                    text = residual
+                    wm_ref = self.working_memory.resolve_working_reference(text)
+
+        # 2.78 Natural-language error resolution learning ("直った！原因は〇〇だった")
+        res_learn_intent = parse_resolution_report_intent(text)
+        if isinstance(res_learn_intent, dict):
+            last_err = self.working_memory.get_last_error()
+            note = str(res_learn_intent.get("resolution_note") or "")
+            fp = str((last_err or {}).get("fingerprint") or "")
+            err_kind = str((last_err or {}).get("error_kind") or "generic_error")
+            err_sum = str((last_err or {}).get("exception_line") or (last_err or {}).get("summary") or note)
+            f_hint = str((last_err or {}).get("file_hint") or "")
+            learn_res = self.stuck_assist.learn_resolution(
+                fingerprint=fp,
+                error_kind=err_kind,
+                error_summary=err_sum,
+                resolution_note=note,
+                file_hint=f_hint,
+                project_tag=str(self.active_project or ""),
+                storage_frozen=self._is_storage_frozen(),
+            )
+            if learn_res.get("saved"):
+                self.embodied_state.set_state("eureka", detail="resolution_learned", force=True)
+                reply = (
+                    f"解決お疲れさま！『{note}』を今回のエラー解決メモとして覚えたよ。次同じエラーが出たらすぐ思い出すね！"
+                    if ui_lang_wm.startswith("ja")
+                    else f'Awesome! Saved "{note}" as the fix memory for this error so I can remind you next time.'
+                )
+            else:
+                reply = (
+                    f"解決お疲れさま！今はディスク空き容量保護（100GB床凍結）中だからディスク保存は控えたけど、『{note}』は今のセッションで覚えておくね。"
+                    if ui_lang_wm.startswith("ja")
+                    else f'Glad it is fixed! Disk floor freeze is active so I skipped disk write, keeping "{note}" in session memory.'
+                )
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="proud",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
+            )
+            return {
+                "status": "ok",
+                "route": "error_resolution_learned",
+                "learn_result": learn_res,
+                "reply": reply,
+                "emotion": "proud",
+                "tts": tts_meta,
+            }
+
         # 2.8 Conversational Daily Digest / temporal recap questions
         digest_intent = self._parse_daily_digest_chat_intent(text)
         if digest_intent is not None:
@@ -2576,35 +2885,47 @@ class ReverieDaemon:
                 record_turn=True,
             )
 
-        # 2.85 Save last research result to research note via ApprovedActionRunner
-        if is_save_last_research_intent(text):
+        # 2.85 Save last finding (Research / DualBrain / StuckDiagnosis / DailyDigest) to research note
+        if is_save_last_research_intent(text) or bool(wm_ref.get("save_finding_intent")):
+            last_finding = self.working_memory.get_last_finding()
             last_res = self.research_engine.get_last_result()
             ui_lang_sr = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
-            if last_res is None:
+            target_title = ""
+            target_summary = ""
+            target_origin = "research"
+            if isinstance(last_finding, dict) and str(last_finding.get("summary") or "").strip():
+                target_title = str(last_finding.get("title") or "Working Finding")
+                target_summary = str(last_finding.get("summary") or "")
+                target_origin = str(last_finding.get("origin") or "research")
+            elif isinstance(last_res, dict) and str(last_res.get("summary") or "").strip():
+                target_title = str(last_res.get("query") or "Research Note")
+                target_summary = str(last_res.get("summary") or "")
+                target_origin = "research"
+            else:
                 reply = (
-                    "まだ直近の調査結果がないみたい。先に調べたいテーマや URL を教えてね！"
+                    "まだ直近の調査・診断結果がないみたい。先に調べたいテーマやエラーを教えてね！"
                     if ui_lang_sr.startswith("ja")
-                    else "There is no recent research result to save yet. Ask me to research a topic or URL first!"
+                    else "There is no recent research or diagnosis result to save yet. Ask me to investigate a topic or error first!"
                 )
                 tts_meta = self._dispatch_partner_reply_speech(
                     reply, emotion="curious", focus_state=focus_state, explicit_play_audio=explicit_play_audio
                 )
                 return {"status": "ok", "route": "research_save_empty", "reply": reply, "emotion": "curious", "tts": tts_meta}
-            slug = f"research_{int(time.time())}"
+            slug = f"{target_origin}_{int(time.time())}"
             proposal = self.action_runner.propose_action(
                 action_kind="save_research_note",
                 params={
                     "slug": slug,
-                    "title": last_res.get("query") or "Research Note",
-                    "content": last_res.get("summary") or "",
+                    "title": target_title,
+                    "content": target_summary,
                 },
-                target_summary=f"調査ノート保存: {str(last_res.get('query') or '')[:80]}",
+                target_summary=f"ノート保存 ({target_origin}): {target_title[:70]}",
             )
             self.embodied_state.set_state("eureka", detail="note_proposed", force=True)
             reply = (
-                f"了解！直近の調査結果（『{last_res.get('query', '')[:40]}』）をノートに保存する提案を用意したよ。承認ボタンで保存できるよ！"
+                f"了解！直近の結果（『{target_title[:40]}』）をノートに保存する提案を用意したよ。承認ボタンで保存できるよ！"
                 if ui_lang_sr.startswith("ja")
-                else f'Prepared a save-note proposal for your last research ("{last_res.get("query", "")[:40]}"). Approve to save!'
+                else f'Prepared a save-note proposal for your last {target_origin} result ("{target_title[:40]}"). Approve to save!'
             )
             tts_meta = self._dispatch_partner_reply_speech(
                 reply, emotion="cheerful", focus_state=focus_state, explicit_play_audio=explicit_play_audio
@@ -2615,14 +2936,17 @@ class ReverieDaemon:
                 "reply": reply,
                 "emotion": "cheerful",
                 "proposal": proposal,
+                "finding_origin": target_origin,
                 "last_research": last_res,
+                "last_finding": last_finding,
                 "tts": tts_meta,
             }
 
-        # 2.9 Secretary Commitments & Reminders natural-language intent (JA/EN, < 1 ms)
+        # 2.9 Secretary Commitments & Reminders natural-language intent (JA/EN, < 1 ms, with WorkingMemory deictic expansion)
         ui_lang_cmt = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        cmt_input_text = str(wm_ref.get("expanded_commitment_text") or text)
         cmt_res = self.commitments.handle_chat_intent(
-            text,
+            cmt_input_text,
             active_project=self.active_project,
             lang=ui_lang_cmt,
         )
@@ -2630,6 +2954,12 @@ class ReverieDaemon:
             hint_st = str(cmt_res.get("embodied_state_hint") or "eureka")
             if hint_st != "idle_relax":
                 self.embodied_state.set_state(hint_st, detail=f"commitment_{cmt_res.get('action', 'ok')}", force=True)
+            cmt_obj = cmt_res.get("commitment")
+            if isinstance(cmt_obj, dict):
+                self.working_memory.add_entities(
+                    [str(cmt_obj.get("commitment_id") or ""), str(cmt_obj.get("title") or "")],
+                    storage_frozen=self._is_storage_frozen(),
+                )
             reply = str(cmt_res.get("reply") or "")
             emo = str(cmt_res.get("emotion") or "cheerful")
             tts_meta = self._dispatch_partner_reply_speech(
@@ -2642,10 +2972,61 @@ class ReverieDaemon:
                 "status": "ok",
                 "route": "commitment",
                 "action": cmt_res.get("action"),
-                "commitment": cmt_res.get("commitment"),
+                "commitment": cmt_obj,
                 "commitments": cmt_res.get("commitments"),
+                "resolved_from": wm_ref.get("resolved_from"),
                 "reply": reply,
                 "emotion": emo,
+                "tts": tts_meta,
+            }
+
+        # 2.95 Stuck Diagnosis direct route (pasted traceback or follow-up about last error)
+        stuck_intent = detect_stuck_chat_intent(text, has_last_error=wm_ref.get("last_error") is not None)
+        if isinstance(stuck_intent, dict):
+            last_err = wm_ref.get("last_error")
+            if bool(stuck_intent.get("delegate_dual_brain")):
+                # Enrich query with last_error_context before handing off to DualBrain
+                err_extra = ""
+                if isinstance(last_err, dict):
+                    err_extra = (
+                        f" [対象エラー: {last_err.get('exception_line') or last_err.get('summary')} "
+                        f"@ {last_err.get('file_hint')}:{last_err.get('line_no')}]"
+                    )
+                enriched_q = f"{text}{err_extra}".strip()
+                return self.dual_brain.accept_and_dispatch(
+                    text=enriched_q,
+                    body=body,
+                    focus_state=focus_state,
+                    active_project=self.active_project,
+                    play_audio=play_audio,
+                )
+            target_input: dict[str, Any] | str | None = (
+                stuck_intent["snippet"] if stuck_intent.get("kind") == "pasted_error" else last_err
+            )
+            if target_input is None:
+                reply = (
+                    "いま手元に直近のエラー記録がないみたい。エラーログを貼り付けてくれるか、ログ監視に登録してくれたらすぐ 3 点突合で診断するよ！"
+                    if ui_lang_wm.startswith("ja")
+                    else "I don't have a recent error on file yet. Paste the traceback or register a build log and I will diagnose it immediately!"
+                )
+                tts_meta = self._dispatch_partner_reply_speech(
+                    reply, emotion="curious", focus_state=focus_state, explicit_play_audio=explicit_play_audio
+                )
+                return {"status": "ok", "route": "stuck_diagnosis", "diagnosis": None, "reply": reply, "emotion": "curious", "tts": tts_meta}
+
+            diag_out = self.handle_stuck_diagnose(
+                {"error_event": target_input, "lang": ui_lang_wm, "question": text, "use_llm": bool(body.get("use_llm", False))},
+            )
+            reply = str(diag_out.get("reply") or "")
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply, emotion="curious", focus_state=focus_state, explicit_play_audio=explicit_play_audio
+            )
+            return {
+                "status": "ok",
+                "route": "stuck_diagnosis",
+                "diagnosis": diag_out.get("diagnosis"),
+                "reply": reply,
+                "emotion": "curious",
                 "tts": tts_meta,
             }
 
@@ -2672,6 +3053,16 @@ class ReverieDaemon:
             reply = str(res.get("speech_text") or "")
             if res.get("status") == "blocked":
                 reply = "今はプライバシー保護中の画面だから、読み取りを止めてあるよ。必要なら一時アンロックを指示してね。"
+            elif res.get("status") == "ok" and reply:
+                try:
+                    self.working_memory.set_last_finding(
+                        origin="screen_query",
+                        title=text[:80],
+                        summary=reply,
+                        storage_frozen=self._is_storage_frozen(),
+                    )
+                except Exception:
+                    pass
             return {
                 "status": res.get("status", "ok"),
                 "route": "screen_query",
@@ -2719,22 +3110,29 @@ class ReverieDaemon:
         mesh_query = any(k in text_low for k in _MESH_STATUS_KEYWORDS)
         mesh_line = self.multi_pc_mesh.mesh_summary()
 
-        # Layer C (<= 450 chars): Recent 30-min multi-turn chat sliding window
-        recent_turns = self.db.get_recent_chat_turns_within(within_sec=1800.0, limit=8)
-        history_messages, history_chars = self._build_history_window(
-            recent_turns,
-            max_chars=450,
-            max_messages=6,
-        )
-
-        # Layer B (<= 350 chars): Recent multi-PC activity, episodes & confirmed habits snapshot
-        activity_snapshot = self.daily_digest.build_compact_activity_snapshot(
-            hours=6.0,
-            max_chars=350,
+        # Working Context Block (<= 260 chars): active session_constraints, focus_topic, recent error/finding
+        working_block, working_meta = self.working_memory.build_prompt_block(
+            max_chars=260,
+            query=text,
             lang=ui_lang,
         )
 
-        # Layer A (<= 950 chars, total A+B+C <= 1,600 chars): Recency + active-project + diversity + follow-up recall
+        # Layer C (<= 300 chars): Recent 30-min multi-turn chat sliding window
+        recent_turns = self.db.get_recent_chat_turns_within(within_sec=1800.0, limit=8)
+        history_messages, history_chars = self._build_history_window(
+            recent_turns,
+            max_chars=300,
+            max_messages=6,
+        )
+
+        # Layer B (<= 260 chars): Recent multi-PC activity, episodes & confirmed habits snapshot
+        activity_snapshot = self.daily_digest.build_compact_activity_snapshot(
+            hours=6.0,
+            max_chars=260,
+            lang=ui_lang,
+        )
+
+        # Layer A (<= 950 chars, total Working + A + B + C <= 1,600 chars)
         research_intent = detect_research_intent(text)
         explicit_urls = body.get("urls") if isinstance(body.get("urls"), list) else None
         needs_quick_research = bool(research_intent.get("needs_research") or explicit_urls or body.get("allow_web") is True)
@@ -2744,8 +3142,12 @@ class ReverieDaemon:
             force=True,
         )
         recent_project_tags = self.db.list_recent_active_project_tags(hours=24.0, limit=8)
+        recall_query = text
+        wm_topic = str(working_meta.get("working_topic") or "").strip()
+        if wm_topic and len(text) < 28:
+            recall_query = f"{text} {wm_topic}"
         recall_res = self.corpus_recall.recall(
-            text,
+            recall_query,
             active_project=self.active_project,
             recent_project_tags=recent_project_tags,
             recent_chat_turns=recent_turns,
@@ -2760,27 +3162,37 @@ class ReverieDaemon:
             mid = str(h.get("mod_id") or "")
             if mid and mid not in recalled_shards:
                 recalled_shards.append(mid)
-        recall_budget = max(200, min(950, 1600 - history_chars - len(activity_snapshot)))
+
+        total_mem_budget = 1600
+        recall_budget = max(
+            180,
+            min(950, total_mem_budget - len(working_block) - history_chars - len(activity_snapshot)),
+        )
         recall_snippet = (
             self.corpus_recall.format_recall_context(recalled_hits, max_chars=recall_budget)
             if recalled_hits
             else ""
         )
-        # Hard guard: total injected memory across Layers A + B + C <= 1,600 chars
-        total_mem_budget = 1600
-        if len(recall_snippet) + len(activity_snapshot) + history_chars > total_mem_budget:
-            avail_recall = max(0, total_mem_budget - len(activity_snapshot) - history_chars)
+        # Hard guard: len(Working) + len(LayerA) + len(LayerB) + len(LayerC) <= 1,600 chars
+        if len(working_block) + len(recall_snippet) + len(activity_snapshot) + history_chars > total_mem_budget:
+            avail_recall = max(0, total_mem_budget - len(working_block) - len(activity_snapshot) - history_chars)
             if len(recall_snippet) > avail_recall:
                 recall_snippet = (
                     (recall_snippet[: avail_recall - 1].rstrip() + "…") if avail_recall > 20 else ""
                 )
-        if len(recall_snippet) + len(activity_snapshot) + history_chars > total_mem_budget:
-            avail_act = max(0, total_mem_budget - len(recall_snippet) - history_chars)
+        if len(working_block) + len(recall_snippet) + len(activity_snapshot) + history_chars > total_mem_budget:
+            avail_act = max(0, total_mem_budget - len(working_block) - len(recall_snippet) - history_chars)
             if len(activity_snapshot) > avail_act:
                 activity_snapshot = (
                     (activity_snapshot[: avail_act - 1].rstrip() + "…") if avail_act > 20 else ""
                 )
-        injected_chars = len(recall_snippet) + len(activity_snapshot) + history_chars
+        if len(working_block) + len(recall_snippet) + len(activity_snapshot) + history_chars > total_mem_budget:
+            avail_wm = max(0, total_mem_budget - len(recall_snippet) - len(activity_snapshot) - history_chars)
+            if len(working_block) > avail_wm:
+                working_block = (
+                    (working_block[: avail_wm - 1].rstrip() + "…") if avail_wm > 16 else working_block[:avail_wm]
+                )
+        injected_chars = len(working_block) + len(recall_snippet) + len(activity_snapshot) + history_chars
 
         # Step 3.2: Quick URL / Web + Local cross-source research when requested
         research_bundle: Any = None
@@ -2807,6 +3219,8 @@ class ReverieDaemon:
             "あなたはユーザーの傍らに常駐する温かく簡潔な相棒パートナー AI（Reverie）です。"
             "日本語で自然に返答してください。" + context_line
         )
+        if working_block:
+            system_content += f"\n[現在の作業文脈・短期ルール]\n{working_block}"
         if mesh_line:
             system_content += f"\n自宅 LAN マルチ PC 稼働状況: {mesh_line}"
         if activity_snapshot:
@@ -2918,6 +3332,24 @@ class ReverieDaemon:
                 mode=research_bundle.mode,
                 sources=research_context["sources"],
             )
+            self.working_memory.set_last_finding(
+                origin="research",
+                title=research_bundle.query or text[:80],
+                summary=reply,
+                sources=research_context["sources"],
+                storage_frozen=self._is_storage_frozen(),
+            )
+        try:
+            self.working_memory.set_focus_topic(
+                text[:80],
+                active_project=str(self.active_project or ""),
+                storage_frozen=self._is_storage_frozen(),
+            )
+            if recalled_hits:
+                ents = [str(h.get("rel_path") or h.get("mod_id") or "") for h in recalled_hits[:3]]
+                self.working_memory.add_entities(ents, storage_frozen=self._is_storage_frozen())
+        except Exception:
+            pass
 
         if research_context["used"] or recalled_hits or engram_online:
             self.embodied_state.set_state("eureka", detail="answer_ready", force=True)
@@ -2973,6 +3405,9 @@ class ReverieDaemon:
                 "history_turns_used": len(history_messages),
                 "expanded_query_used": bool(recall_res.get("expanded_query_used", False)),
                 "injected_chars": injected_chars,
+                "working_topic": str(working_meta.get("working_topic") or ""),
+                "active_constraints_count": int(working_meta.get("active_constraints_count") or 0),
+                "used_error_context": bool(working_meta.get("used_error_context", False)),
             },
             "ek_meta": engram_resp.get("ek_meta") if isinstance(engram_resp, dict) else None,
         }
@@ -2980,6 +3415,99 @@ class ReverieDaemon:
             result["speak_result"] = speak_result
             result["first_audio_ready_ms"] = first_audio_ready_ms
         return result
+
+    def handle_stuck_diagnose(self, body: dict[str, Any]) -> dict[str, Any]:
+        """オンデマンド 3 点根拠突合エラー診断を実行し WorkingMemory ＆ SSE を更新する。"""
+        ui_lang = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        raw_ev = body.get("error_event")
+        snippet = str(body.get("snippet") or "").strip()
+        log_name = str(body.get("log_name") or "").strip()
+
+        target: dict[str, Any] | str | None = None
+        if raw_ev is not None:
+            target = raw_ev
+        elif snippet:
+            target = {"snippet": snippet, "log_name": log_name or "manual"}
+        else:
+            last_err = self.working_memory.get_last_error()
+            if last_err is not None:
+                target = last_err
+            else:
+                scan_errs = self.log_watcher.scan_incremental()
+                if scan_errs:
+                    target = scan_errs[0]
+
+        if target is None:
+            return {
+                "status": "ok",
+                "diagnosis": None,
+                "reply": (
+                    "直近のエラーは検知されていないよ。"
+                    if ui_lang.startswith("ja")
+                    else "No recent errors detected."
+                ),
+            }
+
+        self.embodied_state.set_state("searching", detail="stuck_diagnosis", force=True)
+        try:
+            report = self.stuck_assist.diagnose_error(
+                target,
+                active_project=self.active_project,
+                lang=ui_lang,
+            )
+            rdict = report.to_dict()
+            cand_fix = (
+                str((report.past_resolution or {}).get("resolution_note") or "")
+                if isinstance(report.past_resolution, dict)
+                else ""
+            )
+            frozen = self._is_storage_frozen()
+            self.working_memory.set_last_error(
+                {
+                    "fingerprint": report.fingerprint,
+                    "error_kind": report.error_kind,
+                    "summary": report.exception_line,
+                    "exception_line": report.exception_line,
+                    "file_hint": report.file_hint,
+                    "line_no": report.line_no,
+                    "log_name": report.log_name or log_name,
+                    "candidate_fix": cand_fix,
+                    "repeat_count": report.repeat_count,
+                    "is_repeated_stuck": report.is_repeated_stuck,
+                },
+                storage_frozen=frozen,
+            )
+            advice = report.quick_advice_ja if ui_lang.startswith("ja") else report.quick_advice_en
+            summary_for_note = f"{advice}\n\n{report.prompt_evidence_block}".strip()
+            self.working_memory.set_last_finding(
+                origin="stuck_diagnosis",
+                title=f"エラー診断: {report.exception_line[:70]}",
+                summary=summary_for_note,
+                sources=[h.get("rel_path", "") for h in report.corpus_hits[:3]],
+                storage_frozen=frozen,
+            )
+            self.embodied_state.set_state("eureka", detail="stuck_diagnosis_ready", force=True)
+            self.event_bus.publish(
+                "stuck_diagnosis_ready",
+                {
+                    "fingerprint": report.fingerprint,
+                    "error_kind": report.error_kind,
+                    "exception_line": report.exception_line,
+                    "file_hint": report.file_hint,
+                    "line_no": report.line_no,
+                    "log_name": report.log_name,
+                    "has_past_resolution": report.past_resolution is not None,
+                    "quick_advice": advice,
+                },
+            )
+            return {
+                "status": "ok",
+                "diagnosis": rdict,
+                "reply": advice,
+            }
+        except Exception:
+            self.embodied_state.clear_state(expected_state="searching")
+            raise
 
     def _build_handler_class(self) -> type[BaseHTTPRequestHandler]:
         daemon = self
@@ -3449,6 +3977,50 @@ class ReverieDaemon:
                                 "status": "ok",
                                 "commitments": items,
                                 "open_count": open_cnt,
+                            },
+                        )
+                        return
+
+                    if path == "/v1/diagnostics/stuck":
+                        watched = daemon.log_watcher.list_watched_logs()
+                        res_list = daemon.db.list_error_resolutions(limit=50)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "last_error_context": daemon.working_memory.get_last_error(),
+                                "last_report": daemon.stuck_assist.get_last_report(),
+                                "watched_logs": watched,
+                                "watched_logs_count": len(watched),
+                                "resolutions_count": len(res_list),
+                                "log_error_count": daemon._log_error_count,
+                            },
+                        )
+                        return
+
+                    if path == "/v1/diagnostics/resolutions":
+                        try:
+                            lim_r = int((query.get("limit") or ["30"])[0])
+                        except ValueError:
+                            lim_r = 30
+                        items = daemon.db.list_error_resolutions(limit=lim_r)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                "resolutions": items,
+                                "count": len(items),
+                            },
+                        )
+                        return
+
+                    if path == "/v1/memory/working_context":
+                        snap_wm = daemon.working_memory.snapshot()
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "ok",
+                                **snap_wm,
                             },
                         )
                         return
@@ -4418,6 +4990,53 @@ class ReverieDaemon:
                             self._send_json(HTTPStatus.NOT_FOUND, res)
                             return
                         self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/diagnostics/stuck/diagnose":
+                        res_diag = daemon.handle_stuck_diagnose(body)
+                        self._send_json(HTTPStatus.OK, res_diag)
+                        return
+
+                    if path == "/v1/diagnostics/resolutions":
+                        action = str(body.get("action") or "upsert").strip().lower()
+                        if action == "delete":
+                            fp_del = str(body.get("fingerprint") or "").strip()
+                            if not fp_del:
+                                raise ValueError("Missing required field 'fingerprint'.")
+                            deleted = daemon.db.delete_error_resolution(fp_del)
+                            self._send_json(HTTPStatus.OK, {"status": "ok", "deleted": deleted, "fingerprint": fp_del})
+                            return
+                        note = str(body.get("resolution_note") or "").strip()
+                        if not note:
+                            raise ValueError("Missing required field 'resolution_note'.")
+                        last_err = daemon.working_memory.get_last_error() or {}
+                        fp_val = str(body.get("fingerprint") or last_err.get("fingerprint") or "").strip()
+                        kind_val = str(body.get("error_kind") or last_err.get("error_kind") or "generic_error").strip()
+                        sum_val = str(body.get("error_summary") or last_err.get("exception_line") or note).strip()
+                        f_hint = str(body.get("file_hint") or last_err.get("file_hint") or "").strip()
+                        learn_res = daemon.stuck_assist.learn_resolution(
+                            fingerprint=fp_val,
+                            error_kind=kind_val,
+                            error_summary=sum_val,
+                            resolution_note=note,
+                            file_hint=f_hint,
+                            project_tag=str(body.get("project_tag") or daemon.active_project or ""),
+                            storage_frozen=daemon._is_storage_frozen(),
+                        )
+                        self._send_json(HTTPStatus.OK, {"status": "ok", **learn_res})
+                        return
+
+                    if path == "/v1/memory/working_context/clear":
+                        slot_target = str(body.get("slot") or "all").strip()
+                        clr = daemon.working_memory.clear(
+                            slot_target,
+                            storage_frozen=daemon._is_storage_frozen(),
+                        )
+                        daemon.event_bus.publish(
+                            "working_context_updated",
+                            {"action": "clear", "slot": slot_target, "snapshot": daemon.working_memory.snapshot()},
+                        )
+                        self._send_json(HTTPStatus.OK, {"status": "ok", **clr})
                         return
 
                     if path == "/v1/senses/watch_log":

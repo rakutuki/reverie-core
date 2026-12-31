@@ -232,7 +232,7 @@ def check_1_brain_pairing_states_and_disconnect_log_hygiene() -> None:
         ready_s = time.perf_counter() - t_start
         poll_s = time.perf_counter() - t0
         assert code == 200 and st1["status"] == "ok"
-        assert st1["version"] == reverie.__version__ == "0.10.0"
+        assert st1["version"] == reverie.__version__ == "0.11.0"
         assert st1["brain_link_state"] == "standalone_demo", f"Expected standalone_demo, got {st1}"
         assert st1["brain_link"]["brain_link_state"] == "standalone_demo"
         assert poll_s < 0.25 and ready_s < 0.5, f"Slow readiness: ready={ready_s:.3f}s poll={poll_s:.3f}s"

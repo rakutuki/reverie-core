@@ -50,7 +50,7 @@ _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _MAX_REDIRECTS = 3
 _DEFAULT_TIMEOUT_SEC = 6.0
 _MAX_READ_BYTES = 512 * 1024
-_USER_AGENT = "reverie-core/0.10.0 (+local-assistant; read-only)"
+_USER_AGENT = "reverie-core/0.11.0 (+local-assistant; read-only)"
 
 _ALLOWED_CONTENT_PREFIXES: tuple[str, ...] = (
     "text/",

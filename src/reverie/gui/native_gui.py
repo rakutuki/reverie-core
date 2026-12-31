@@ -1056,8 +1056,21 @@ class ReverieNativePartnerApp:
         c_chat = ttk.Frame(outer_chat, style="Card.TFrame", padding=(12, 10))
         c_chat.pack(fill="both", expand=True)
 
-        self.lbl_sec_chat = ttk.Label(c_chat, text="", style="Section.TLabel")
-        self.lbl_sec_chat.pack(anchor="w")
+        row_chat_hdr = ttk.Frame(c_chat, style="Card.TFrame")
+        row_chat_hdr.pack(fill="x")
+        self.lbl_sec_chat = ttk.Label(row_chat_hdr, text="", style="Section.TLabel")
+        self.lbl_sec_chat.pack(side="left")
+        self.btn_reset_context = ttk.Button(
+            row_chat_hdr, text="", style="Dark.TButton", command=self._on_reset_context
+        )
+        self.btn_reset_context.pack(side="right", padx=(4, 0))
+        self.btn_diagnose_stuck = ttk.Button(
+            row_chat_hdr, text="", style="Dark.TButton", command=self._on_diagnose_stuck
+        )
+        self.btn_diagnose_stuck.pack(side="right", padx=(4, 0))
+        self.lbl_wm_status = ttk.Label(row_chat_hdr, text="", style="CardMuted.TLabel")
+        self.lbl_wm_status.pack(side="right", padx=(8, 4))
+        self._wm_summary: dict[str, Any] = {}
 
         self.txt_chat = tk.Text(
             c_chat,
@@ -1554,6 +1567,8 @@ class ReverieNativePartnerApp:
             (self.btn_overlay_reset_pos, "btn_overlay_reset_pos"),
             (self.chk_overlay_hover_fade, "chk_overlay_hover_fade"),
             (self.lbl_sec_chat, "sec_quick_chat"),
+            (self.btn_diagnose_stuck, "btn_diagnose_stuck"),
+            (self.btn_reset_context, "btn_reset_context"),
             (self.btn_send_chat, "btn_send"),
             (self.btn_daily_digest, "btn_daily_digest"),
             # Tab 2
@@ -1612,6 +1627,7 @@ class ReverieNativePartnerApp:
             tk_call(widget._w, "configure", "-text", s_map.get(key, key))
 
         tk_call(self.lbl_footer_port._w, "configure", "-text", t("footer_port_info", lang, url=self.base_url))
+        self._render_wm_bar()
 
         # Notebook tabs
         nb_w = self.notebook._w
@@ -1755,6 +1771,8 @@ class ReverieNativePartnerApp:
                                     self._ui_queue.put(("embodied_state", parsed))
                                 elif nm in ("commitment_updated", "commitment_reminder"):
                                     self._ui_queue.put(("refresh_commitments", None))
+                                elif nm in ("stuck_diagnosis_ready", "working_context_updated", "build_log_error"):
+                                    self._ui_queue.put(("refresh_wm", None))
                             ev_name = "message"
                             data_lines = []
                         elif line.startswith("event:"):
@@ -1810,6 +1828,8 @@ class ReverieNativePartnerApp:
                         self._render_embodied_badge()
                 elif kind == "refresh_commitments":
                     self._refresh_commitments()
+                elif kind == "refresh_wm":
+                    self._refresh_working_context()
                 elif kind == "callback":
                     fn, res, err = payload
                     try:
@@ -1969,6 +1989,10 @@ class ReverieNativePartnerApp:
         if isinstance(emb, dict):
             self._embodied_state = dict(emb)
         self._render_embodied_badge()
+        wm = data.get("working_memory")
+        if isinstance(wm, dict):
+            self._wm_summary = dict(wm)
+        self._render_wm_bar()
 
         self.lbl_presence_info.configure(
             text=t(
@@ -2247,6 +2271,76 @@ class ReverieNativePartnerApp:
         if used_act:
             return t("chat_mem_badge_activity", self.lang)
         return ""
+
+    def _render_wm_bar(self) -> None:
+        wm = self._wm_summary if isinstance(self._wm_summary, dict) else {}
+        topic = str(wm.get("working_topic") or "").strip()
+        constraints = int(wm.get("active_constraints_count") or 0)
+        has_err = bool(wm.get("has_error_context", False))
+        if not topic and constraints == 0 and not has_err:
+            self.lbl_wm_status.configure(text=t("wm_ctx_empty", self.lang))
+            return
+        err_lbl = t("wm_err_active", self.lang) if has_err else t("wm_err_none", self.lang)
+        short_t = (topic[:18] + "…") if len(topic) > 19 else (topic or "-")
+        self.lbl_wm_status.configure(
+            text=t("wm_ctx_status", self.lang, topic=short_t, constraints=constraints, err=err_lbl)
+        )
+
+    def _refresh_working_context(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                return
+            code, data = res
+            if code != 200 or not isinstance(data, dict):
+                return
+            ft = data.get("focus_topic") if isinstance(data.get("focus_topic"), dict) else {}
+            self._wm_summary = {
+                "working_topic": str(ft.get("topic") or ""),
+                "active_constraints_count": int(data.get("active_constraints_count") or 0),
+                "has_error_context": bool(data.get("has_error_context", False)),
+            }
+            self._render_wm_bar()
+
+        self._run_async(lambda: self.http.request_json("/v1/memory/working_context"), _done)
+
+    def _on_diagnose_stuck(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                self.lbl_partner_feedback.configure(text=t("msg_offline_err", self.lang))
+                return
+            code, body = res
+            if code == 200 and isinstance(body, dict):
+                reply = str(body.get("reply") or t("msg_diag_none", self.lang))
+                self._append_chat_line(f"Reverie [Diag]: {reply}")
+                self._refresh_working_context()
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/diagnostics/stuck/diagnose",
+                method="POST",
+                payload={"lang": self.lang},
+            ),
+            _done,
+        )
+
+    def _on_reset_context(self) -> None:
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is None and res and res[0] == 200:
+                self._wm_summary = {}
+                self._render_wm_bar()
+                self.lbl_partner_feedback.configure(text=t("msg_context_reset", self.lang))
+                return
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/memory/working_context/clear",
+                method="POST",
+                payload={"slot": "all"},
+            ),
+            _done,
+        )
 
     def _on_send_chat(self) -> None:
         text = self.var_chat_input.get().strip()
@@ -3751,7 +3845,7 @@ def run_headless_self_check() -> dict[str, Any]:
                     200,
                     {
                         "status": "ok",
-                        "version": "0.10.0",
+                        "version": "0.11.0",
                         "focus_state": "MICRO_PAUSE",
                         "active_project": "demo-project",
                         "policy": {

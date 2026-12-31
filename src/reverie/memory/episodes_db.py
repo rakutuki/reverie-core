@@ -293,6 +293,28 @@ class EpisodesDB:
 
                 CREATE INDEX IF NOT EXISTS idx_commitments_status_remind
                     ON secretary_commitments(status, remind_at, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS error_resolutions (
+                    fingerprint     TEXT PRIMARY KEY,
+                    error_kind      TEXT NOT NULL,
+                    error_summary   TEXT NOT NULL,
+                    file_hint       TEXT NOT NULL DEFAULT '',
+                    resolution_note TEXT NOT NULL,
+                    project_tag     TEXT NOT NULL DEFAULT '',
+                    hit_count       INTEGER NOT NULL DEFAULT 1,
+                    created_at      REAL NOT NULL,
+                    updated_at      REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_error_resolutions_kind_updated
+                    ON error_resolutions(error_kind, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS working_memory_state (
+                    slot_key     TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    expires_at   REAL NOT NULL,
+                    updated_at   REAL NOT NULL
+                );
                 """
             )
             cols = {
@@ -2146,6 +2168,212 @@ class EpisodesDB:
             )
             self._conn.commit()
             return int(cur.rowcount) > 0
+
+    # --- Error Resolutions Memory (v0.11.0) ---
+
+    def upsert_error_resolution(
+        self,
+        fingerprint: str,
+        error_kind: str,
+        error_summary: str,
+        resolution_note: str,
+        *,
+        file_hint: str = "",
+        project_tag: str = "",
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """エラー指紋に対する解決策メモをスクラブ済みで登録・更新する。"""
+        fp = _scrub_commitment_text(fingerprint, max_len=64)
+        if not fp:
+            raise ValueError("fingerprint must be non-empty")
+        clean_note = _scrub_commitment_text(resolution_note, max_len=600)
+        if not clean_note:
+            raise ValueError("resolution_note must be non-empty")
+        clean_kind = _scrub_commitment_text(error_kind or "generic_error", max_len=64) or "generic_error"
+        clean_summary = _scrub_commitment_text(error_summary or clean_kind, max_len=320)
+        clean_file = _scrub_commitment_text(file_hint, max_len=160)
+        clean_proj = _scrub_commitment_text(project_tag, max_len=64)
+        now = float(now_ts) if now_ts is not None else time.time()
+
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO error_resolutions (
+                    fingerprint, error_kind, error_summary, file_hint,
+                    resolution_note, project_tag, hit_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(fingerprint) DO UPDATE SET
+                    error_kind = excluded.error_kind,
+                    error_summary = excluded.error_summary,
+                    file_hint = CASE WHEN excluded.file_hint != '' THEN excluded.file_hint ELSE error_resolutions.file_hint END,
+                    resolution_note = excluded.resolution_note,
+                    project_tag = CASE WHEN excluded.project_tag != '' THEN excluded.project_tag ELSE error_resolutions.project_tag END,
+                    hit_count = error_resolutions.hit_count + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (fp, clean_kind, clean_summary, clean_file, clean_note, clean_proj, now, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM error_resolutions WHERE fingerprint = ?",
+                (fp,),
+            ).fetchone()
+            return dict(row) if row is not None else {}
+
+    def find_error_resolution(
+        self,
+        *,
+        fingerprint: str = "",
+        error_kind: str = "",
+        error_summary: str = "",
+    ) -> dict[str, Any] | None:
+        """指紋完全一致 → 同一 error_kind + exception トークン類似一致の順で過去解決メモを < 2 ms 照会する。"""
+        fp = str(fingerprint or "").strip()
+        kind = str(error_kind or "").strip()
+        summary = str(error_summary or "").strip().lower()
+        with self._lock:
+            if fp:
+                row = self._conn.execute(
+                    "SELECT * FROM error_resolutions WHERE fingerprint = ?",
+                    (fp,),
+                ).fetchone()
+                if row is not None:
+                    out = dict(row)
+                    out["match_type"] = "exact_fingerprint"
+                    return out
+
+            if kind or summary:
+                if kind:
+                    rows = self._conn.execute(
+                        "SELECT * FROM error_resolutions WHERE error_kind = ? ORDER BY updated_at DESC LIMIT 20",
+                        (kind,),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM error_resolutions ORDER BY updated_at DESC LIMIT 20"
+                    ).fetchall()
+                if not rows:
+                    return None
+                q_tokens = {
+                    tok
+                    for tok in re.findall(r"[a-z0-9_]{3,}", summary)
+                    if tok not in ("error", "exception", "line", "file", "traceback")
+                }
+                best: tuple[float, dict[str, Any]] | None = None
+                for r in rows:
+                    rd = dict(r)
+                    cand_sum = str(rd.get("error_summary") or "").lower()
+                    if summary and cand_sum and (summary in cand_sum or cand_sum in summary):
+                        rd["match_type"] = "similar_summary"
+                        return rd
+                    c_tokens = {
+                        tok
+                        for tok in re.findall(r"[a-z0-9_]{3,}", cand_sum)
+                        if tok not in ("error", "exception", "line", "file", "traceback")
+                    }
+                    if q_tokens and c_tokens:
+                        overlap = len(q_tokens & c_tokens) / max(1, min(len(q_tokens), len(c_tokens)))
+                        if overlap >= 0.5 and (best is None or overlap > best[0]):
+                            rd["match_type"] = "similar_tokens"
+                            best = (overlap, rd)
+                if best is not None:
+                    return best[1]
+        return None
+
+    def list_error_resolutions(self, limit: int = 30) -> list[dict[str, Any]]:
+        """登録済みエラー解決メモ一覧を更新降順で返す。"""
+        lim = max(1, min(200, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM error_resolutions ORDER BY updated_at DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_error_resolution(self, fingerprint: str) -> bool:
+        """指定指紋の解決メモを削除する。"""
+        fp = str(fingerprint or "").strip()
+        if not fp:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM error_resolutions WHERE fingerprint = ?",
+                (fp,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount) > 0
+
+    # --- Working Memory Snapshot KV (v0.11.0) ---
+
+    def upsert_working_memory_slot(
+        self,
+        slot_key: str,
+        payload: dict[str, Any],
+        expires_at: float,
+        *,
+        updated_at: float | None = None,
+    ) -> None:
+        """構造化ワーキングメモリの 1 スロットを軽量 KV 永続化する。"""
+        key = str(slot_key or "").strip()
+        if not key:
+            return
+        now = float(updated_at) if updated_at is not None else time.time()
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO working_memory_state (slot_key, payload_json, expires_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(slot_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    expires_at = excluded.expires_at,
+                    updated_at = excluded.updated_at
+                """,
+                (key, payload_json, float(expires_at), now),
+            )
+            self._conn.commit()
+
+    def load_working_memory_slots(self, *, now_ts: float | None = None) -> dict[str, dict[str, Any]]:
+        """有効期限内のワーキングメモリスロットのみを読み込む。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT slot_key, payload_json, expires_at, updated_at FROM working_memory_state WHERE expires_at > ?",
+                (now,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    data = json.loads(str(r["payload_json"]))
+                    if isinstance(data, dict):
+                        out[str(r["slot_key"])] = {
+                            "payload": data,
+                            "expires_at": float(r["expires_at"]),
+                            "updated_at": float(r["updated_at"]),
+                        }
+                except Exception:
+                    continue
+        return out
+
+    def delete_working_memory_slot(self, slot_key: str) -> bool:
+        """指定スロットを DB から削除する。"""
+        key = str(slot_key or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM working_memory_state WHERE slot_key = ?",
+                (key,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount) > 0
+
+    def clear_working_memory_slots(self) -> int:
+        """全ワーキングメモリスロットを DB から削除する。"""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM working_memory_state")
+            self._conn.commit()
+            return int(cur.rowcount)
 
     def close(self) -> None:
         """SQLite 接続を閉じる。"""

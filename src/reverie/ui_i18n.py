@@ -254,6 +254,15 @@ STRINGS: dict[str, dict[str, str]] = {
         "col_cmt_priority": "優先",
         "cmt_when_pause": "一息時",
         "chat_research_badge": "[調査根拠: {summary}]",
+        # Phase 11: stuck diagnosis & working memory
+        "wm_ctx_empty": "文脈: 待機中",
+        "wm_ctx_status": "文脈: {topic} | 制約:{constraints} | {err}",
+        "wm_err_none": "エラーなし",
+        "wm_err_active": "⚠ エラー検知済",
+        "btn_diagnose_stuck": "エラー診断",
+        "btn_reset_context": "文脈リセット",
+        "msg_context_reset": "作業文脈をリセットしました",
+        "msg_diag_none": "直近のエラーはありません",
     },
     "en": {
         # Window & header
@@ -484,6 +493,15 @@ STRINGS: dict[str, dict[str, str]] = {
         "col_cmt_priority": "Priority",
         "cmt_when_pause": "On pause",
         "chat_research_badge": "[Sources: {summary}]",
+        # Phase 11: stuck diagnosis & working memory
+        "wm_ctx_empty": "Context: idle",
+        "wm_ctx_status": "Context: {topic} | Rules:{constraints} | {err}",
+        "wm_err_none": "No error",
+        "wm_err_active": "⚠ Error ready",
+        "btn_diagnose_stuck": "Diagnose",
+        "btn_reset_context": "Reset Context",
+        "msg_context_reset": "Working context reset",
+        "msg_diag_none": "No recent errors",
     },
 }
 

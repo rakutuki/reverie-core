@@ -76,6 +76,7 @@ _CREATE_PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     for p in (
         r"^(?:やること|タスク|todo|to-do|リマインド|約束)(?:を)?(?:追加|登録)?[:：]\s*(.+)$",
         r"^(?:add\s+(?:todo|to-do|task|reminder)|todo|task)\s*[:：]\s*(.+)$",
+        r"^add\s+(.+?)\s+to\s+(?:my\s+)?(?:todo|to-do|task)\s*list[!.\s]*$",
         r"^remind\s+me\s+(.+)$",
         r"^remember\s+to\s+(.+)$",
     )

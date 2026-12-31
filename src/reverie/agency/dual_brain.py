@@ -777,6 +777,7 @@ class DualBrainCoordinator:
         remote_worker_fn: Callable[[dict[str, Any]], Any] | None = None,
         research_engine: Any = None,
         embodied_state: Any = None,
+        working_memory: Any = None,
         min_turn_gap_sec: float | None = None,
         p2_retry_backoff_sec: float = 0.35,
         max_p2_retries: int = 4,
@@ -792,6 +793,7 @@ class DualBrainCoordinator:
         self.remote_worker_fn = remote_worker_fn
         self.research_engine = research_engine
         self.embodied_state = embodied_state
+        self.working_memory = working_memory
         self.p2_retry_backoff_sec = max(0.0, min(5.0, float(p2_retry_backoff_sec)))
         self.max_p2_retries = max(0, int(max_p2_retries))
         self.play_audio = bool(play_audio)
@@ -1231,6 +1233,16 @@ class DualBrainCoordinator:
                         mode=str(getattr(evidence_bundle, "mode", "local_only") if evidence_bundle is not None else "local_only"),
                         sources=evidence_sources,
                         job_id=job_id,
+                    )
+                except Exception:
+                    pass
+            if self.working_memory is not None:
+                try:
+                    self.working_memory.set_last_finding(
+                        origin="dual_brain",
+                        title=str(job.get("brief_topic") or query[:80]),
+                        summary=summary,
+                        sources=evidence_sources,
                     )
                 except Exception:
                     pass

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Reverie — Ambient Companion HUD v0.10.0</title>
+<title>Reverie — Ambient Companion HUD v0.11.0</title>
 <style>
 :root {
   --bg: #0b0f1a;
@@ -304,7 +304,7 @@ details summary {
     <div class="brand">
       <span id="connDot" class="dot"></span>
       <span>Reverie</span>
-      <span class="badge ver">v0.10.0</span>
+      <span class="badge ver">v0.11.0</span>
       <span id="focusBadge" class="badge">MICRO_PAUSE</span>
       <span id="embodiedBadge" class="badge hidden"></span>
       <span id="projectBadge" class="badge">project: -</span>
@@ -372,6 +372,17 @@ details summary {
   <div id="actionsCard" class="card hidden">
     <div class="meta-line" style="margin-bottom:6px;">Approved Actions ＆ ロールバック履歴</div>
     <div id="actionsList" class="mini-list"></div>
+  </div>
+
+  <div id="wmCard" class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+      <span id="wmSummary" class="meta-line">文脈: 待機中</span>
+      <span><button id="btnWmDiag" class="btn sm" type="button">診断</button> <button id="btnWmReset" class="btn sm" type="button">Reset</button></span>
+    </div>
+    <div id="stuckMini" class="hidden" style="margin-top:4px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+      <span id="stuckErrLine" class="meta-line"></span>
+      <span><button id="btnStuckTask" class="btn sm" type="button">タスク化</button> <button id="btnStuckFix" class="btn sm primary" type="button">解決メモ</button></span>
+    </div>
   </div>
 
   <div id="commitmentsCard" class="card">
@@ -782,6 +793,7 @@ details summary {
       loadActions();
       loadJobs();
       loadCommitments();
+      loadWorkingContext();
     } catch (_) {
       document.getElementById("connDot").classList.remove("online");
     }
@@ -1184,6 +1196,7 @@ details summary {
     if (res.active_unlocks) { activeUnlocks = res.active_unlocks; renderUnlockBadge(); }
     if (res.route === "glossary_upsert") renderModsAndGlossary();
     if (res.route === "commitment") loadCommitments();
+    loadWorkingContext();
   };
 
   function renderEmbodied(es) {
@@ -1259,6 +1272,29 @@ details summary {
     loadCommitments();
   };
 
+  let lastErr = null;
+  const _g = (id) => document.getElementById(id);
+  async function loadWorkingContext() {
+    try {
+      const r = await api("/v1/memory/working_context"), ja = uiLang === "ja", ft = r.focus_topic?.topic || "", cs = r.session_constraints || [], e = lastErr = r.last_error_context || null, p = [];
+      if (ft) p.push((ja ? "話題:" : "Topic:") + ft.slice(0, 30));
+      if (cs.length) p.push((ja ? "制約:" : "Rules:") + cs.join("/").slice(0, 36));
+      if (e?.exception_line) p.push("⚠" + String(e.exception_line).slice(0, 40));
+      _g("wmSummary").textContent = p.length ? p.join(" | ") : (ja ? "文脈: 待機中" : "Context: idle");
+      _g("btnWmDiag").textContent = ja ? "診断" : "Diagnose";
+      _g("btnStuckTask").textContent = ja ? "タスク化" : "To Task";
+      _g("btnStuckFix").textContent = ja ? "解決メモ" : "Save Fix";
+      if (e?.exception_line) {
+        _g("stuckErrLine").textContent = "⚠ " + String(e.exception_line).slice(0, 56) + (e.file_hint ? ` (${e.file_hint}${e.line_no ? ":" + e.line_no : ""})` : "");
+        _g("stuckMini").classList.remove("hidden");
+      } else _g("stuckMini").classList.add("hidden");
+    } catch (_) {}
+  }
+  _g("btnWmReset").onclick = async () => { await api("/v1/memory/working_context/clear", "POST", { slot: "all" }); loadWorkingContext(); };
+  _g("btnWmDiag").onclick = async () => { const r = await api("/v1/diagnostics/stuck/diagnose", "POST", { lang: uiLang }); if (r.reply) appendMsg("assistant", "[Diag] " + r.reply); loadWorkingContext(); };
+  _g("btnStuckTask").onclick = async () => { if (!lastErr) return; await api("/v1/commitments", "POST", { title: String(lastErr.exception_line || "Fix error").slice(0, 80) + (lastErr.file_hint ? ` (${lastErr.file_hint})` : ""), source: "hud" }); loadCommitments(); };
+  _g("btnStuckFix").onclick = async () => { const n = lastErr && window.prompt(uiLang === "ja" ? "解決メモ:" : "Fix note:"); if (!n || !n.trim()) return; await api("/v1/diagnostics/resolutions", "POST", { fingerprint: lastErr.fingerprint || "", error_kind: lastErr.error_kind || "generic_error", error_summary: lastErr.exception_line || "", file_hint: lastErr.file_hint || "", resolution_note: n.trim() }); appendMsg("assistant", uiLang === "ja" ? "解決メモを記憶しました！" : "Saved fix!"); };
+
   const P2_EVENTS = ["job_queued", "job_progress", "job_completed_callback",
     "action_proposed", "action_executed", "action_rolled_back", "p2_preempted_retry"];
 
@@ -1289,6 +1325,13 @@ details summary {
           }
           return;
         }
+        if (nm === "stuck_diagnosis_ready" || nm === "working_context_updated") {
+          loadWorkingContext();
+          if (nm === "stuck_diagnosis_ready" && d.quick_advice) {
+            document.getElementById("captionLine").textContent = d.quick_advice;
+          }
+          return;
+        }
         if (nm === "ambient_murmur") {
           const pcLbl = d.pc_label || d.pc_target || "notebook";
           const mTxt = String(d.murmur_text || "").trim();
@@ -1316,6 +1359,7 @@ details summary {
           lb.classList.remove("hidden");
           loadActions();
           renderProposals();
+          loadWorkingContext();
         }
       } catch (_) {}
     };
@@ -1323,7 +1367,7 @@ details summary {
      "screen_translate", "tts_speech", "live_caption",
      "translate", "partner_reply", "ambient_proposal", "state_change",
      "policy_change", "privacy_unlock_change", "sleep_consolidated", "build_log_error", "ambient_murmur",
-     "embodied_state", "commitment_updated", "commitment_reminder",
+     "embodied_state", "commitment_updated", "commitment_reminder", "stuck_diagnosis_ready", "working_context_updated",
      "avatar_state_change", "tts_speech_chunk", "tts_stop", "stop_tts", "barge_in", "tts_stopped", "ui_prefs_updated"].concat(P2_EVENTS).forEach((t) => {
       es.addEventListener(t, onPayload);
     });

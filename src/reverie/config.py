@@ -49,6 +49,7 @@ _VALID_POLICY_KEYS = frozenset(
         "default_shield",
         "web_research_enabled",
         "searxng_url",
+        "auto_discover_project_logs",
     }
 )
 
@@ -78,6 +79,7 @@ class PolicyConfig:
         default_shield: bool = True,
         web_research_enabled: bool = True,
         searxng_url: str | None = None,
+        auto_discover_project_logs: bool = True,
         path: Path | None = None,
     ) -> None:
         self._lock = threading.RLock()
@@ -90,6 +92,7 @@ class PolicyConfig:
         self._default_shield = True
         self._web_research_enabled = True
         self._searxng_url = str(os.environ.get("REVERIE_SEARXNG_URL", "") or "").strip()
+        self._auto_discover_project_logs = True
 
         init_patch: dict[str, Any] = {
             "presence_mode": presence_mode,
@@ -98,6 +101,7 @@ class PolicyConfig:
             "precheck_mode": precheck_mode,
             "default_shield": default_shield,
             "web_research_enabled": web_research_enabled,
+            "auto_discover_project_logs": auto_discover_project_logs,
         }
         if searxng_url is not None:
             init_patch["searxng_url"] = searxng_url
@@ -145,6 +149,11 @@ class PolicyConfig:
         with self._lock:
             return self._searxng_url
 
+    @property
+    def auto_discover_project_logs(self) -> bool:
+        with self._lock:
+            return self._auto_discover_project_logs
+
     def snapshot(self) -> dict[str, Any]:
         """現在のポリシー状態のスナップショット辞書を返す。"""
         with self._lock:
@@ -157,6 +166,7 @@ class PolicyConfig:
                 "default_shield": self._default_shield,
                 "web_research_enabled": self._web_research_enabled,
                 "searxng_url": self._searxng_url,
+                "auto_discover_project_logs": self._auto_discover_project_logs,
             }
 
     def update(self, patch: dict[str, Any], persist: bool = True) -> dict[str, Any]:
@@ -177,6 +187,7 @@ class PolicyConfig:
             new_default_shield = self._default_shield
             new_web_research = self._web_research_enabled
             new_searxng_url = self._searxng_url
+            new_auto_discover = self._auto_discover_project_logs
 
             if "presence_mode" in patch:
                 val = patch["presence_mode"]
@@ -263,6 +274,14 @@ class PolicyConfig:
                         raise ValueError("searxng_url must start with http:// or https://")
                     new_searxng_url = cleaned
 
+            if "auto_discover_project_logs" in patch:
+                val = patch["auto_discover_project_logs"]
+                if not isinstance(val, bool):
+                    raise ValueError(
+                        f"auto_discover_project_logs must be bool, got {type(val).__name__}"
+                    )
+                new_auto_discover = val
+
             self._presence_mode = new_presence
             self._observation_mode = new_observation
             self._ambient_screen_interval_sec = new_interval
@@ -271,6 +290,7 @@ class PolicyConfig:
             self._default_shield = new_default_shield
             self._web_research_enabled = new_web_research
             self._searxng_url = new_searxng_url
+            self._auto_discover_project_logs = new_auto_discover
 
             snap = self.snapshot()
             if persist and self.path is not None:

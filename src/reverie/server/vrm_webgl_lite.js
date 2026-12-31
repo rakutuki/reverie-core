@@ -1,7 +1,7 @@
-/* Reverie Zero-CDN WebGL2 VRM 0.x / 1.0 Lite Renderer (v0.10.0) */
+/* Reverie Zero-CDN WebGL2 VRM 0.x / 1.0 Lite Renderer (v0.11.0) */
 (function(G){
 "use strict";
-const VERSION="0.10.0",GLB_MAGIC=0x46546C67,CHUNK_JSON=0x4E4F534A,CHUNK_BIN=0x004E4942;
+const VERSION="0.11.0",GLB_MAGIC=0x46546C67,CHUNK_JSON=0x4E4F534A,CHUNK_BIN=0x004E4942;
 const CI={5120:[Int8Array,1,"getInt8",127],5121:[Uint8Array,1,"getUint8",255],5122:[Int16Array,2,"getInt16",32767],5123:[Uint16Array,2,"getUint16",65535],5125:[Uint32Array,4,"getUint32",4294967295],5126:[Float32Array,4,"getFloat32",1]};
 const TC={SCALAR:1,VEC2:2,VEC3:3,VEC4:4,MAT2:4,MAT3:9,MAT4:16};
 const F32=a=>new Float32Array(a),clamp=(v,a,b)=>v<a?a:v>b?b:v,isN=x=>typeof x==="number",isA=Array.isArray,isU=n=>isN(n)&&Number.isSafeInteger(n)&&n>=0;
