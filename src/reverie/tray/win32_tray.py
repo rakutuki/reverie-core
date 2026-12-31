@@ -196,6 +196,7 @@ DEFAULT_HOTKEYS: dict[str, dict[str, Any]] = {
     "barge_in": {"id": 103, "label": "Alt+Shift+X", "modifiers": _MOD_FLAGS, "vk": 0x58, "enabled": True},
     "open_avatar": {"id": 104, "label": "Alt+Shift+A", "modifiers": _MOD_FLAGS, "vk": 0x41, "enabled": True},
     "toggle_overlay_lock": {"id": 105, "label": "Alt+Shift+L", "modifiers": _MOD_FLAGS, "vk": 0x4C, "enabled": True},
+    "clipboard_assist": {"id": 106, "label": "Alt+Shift+C", "modifiers": _MOD_FLAGS, "vk": 0x43, "enabled": True},
 }
 
 MENU_COMMANDS: list[tuple[int, str, str]] = [
@@ -665,13 +666,38 @@ class Win32TraySupervisor:
                 self._publish("policy_change", {"presence_mode": mode, "source": "tray"})
                 result.update({"ok": True, "presence_mode": mode})
             elif cmd_key == "screen_ask":
-                res = d.screen_bridge.ask_screen(
-                    question="今見ている画面を教えて",
-                    speak_tts=True,
-                    stream_tts=True,
-                    play_audio=self.play_audio_default,
-                )
+                handler_sa = getattr(d, "handle_screen_ask", None)
+                if callable(handler_sa):
+                    res = handler_sa(
+                        {
+                            "question": "今見ている画面を教えて",
+                            "speak_tts": True,
+                            "stream_tts": True,
+                            "play_audio": self.play_audio_default,
+                        }
+                    )
+                else:
+                    res = d.screen_bridge.ask_screen(
+                        question="今見ている画面を教えて",
+                        speak_tts=True,
+                        stream_tts=True,
+                        play_audio=self.play_audio_default,
+                    )
                 result.update({"ok": True, "result": res})
+            elif cmd_key == "clipboard_assist":
+                handler_ca = getattr(d, "handle_clipboard_assist", None)
+                if callable(handler_ca):
+                    res = handler_ca(
+                        {
+                            "instruction": "",
+                            "mode": "auto",
+                            "play_audio": self.play_audio_default,
+                            "source": "hotkey",
+                        }
+                    )
+                    result.update({"ok": True, "result": res})
+                else:
+                    result["error"] = "clipboard_assist_unavailable"
             elif cmd_key == "barge_in":
                 stopper = getattr(d, "stop_voice_speech", None)
                 if callable(stopper):
@@ -724,7 +750,7 @@ class Win32TraySupervisor:
                 res = self.dispatch_command("open_avatar")
             res["hotkey"] = hotkey_name
             return res
-        if hotkey_name in ("screen_ask", "barge_in"):
+        if hotkey_name in ("screen_ask", "barge_in", "clipboard_assist"):
             res = self.dispatch_command(hotkey_name)
             res["hotkey"] = hotkey_name
             return res

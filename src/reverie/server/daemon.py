@@ -13,6 +13,7 @@ import ipaddress
 import json
 import math
 import queue
+import re
 import sys
 import threading
 import time
@@ -42,6 +43,11 @@ from reverie.agency.focus_fsm import (
     MICRO_PAUSE,
     PRIVACY_SHIELD,
     UserFocusFSM,
+)
+from reverie.agency.morning_briefing import (
+    MorningBriefingEngine,
+    parse_daily_focus_intent,
+    parse_morning_briefing_intent,
 )
 from reverie.agency.proactive_gate import AdaptivePresenceEngine, ProposalCandidate
 from reverie.agency.research_engine import (
@@ -78,6 +84,10 @@ from reverie.memory.self_study_config import (
 )
 from reverie.memory.sleep_consolidator import SleepConsolidator
 from reverie.memory.ssh_remote_learner import SshRemoteCorpusLearner
+from reverie.senses.clipboard_assist import (
+    ClipboardAssistEngine,
+    detect_clipboard_chat_intent,
+)
 from reverie.senses.log_watcher import BuildLogWatcher, LogWatcherSecurityError
 from reverie.senses.multi_pc_mesh import (
     MULTI_PC_MESH_FILENAME,
@@ -434,6 +444,25 @@ class ReverieDaemon:
             privacy=self.privacy,
             runtime_dir=config.runtime_dir,
             managed_mods_dir=config.managed_mods_dir,
+        )
+        self.morning_briefing = MorningBriefingEngine(
+            db=self.db,
+            commitments=self.commitments,
+            working_memory=self.working_memory,
+            policy=self.policy,
+            telemetry=self.telemetry,
+            event_bus=self.event_bus,
+        )
+        self.clipboard_assist = ClipboardAssistEngine(
+            policy=self.policy,
+            privacy=self.privacy,
+            probe=self.probe,
+            stuck_diagnosis=self.stuck_assist,
+            research_engine=self.research_engine,
+            commitments=self.commitments,
+            working_memory=self.working_memory,
+            engram=self.engram,
+            event_bus=self.event_bus,
         )
         self.murmur_engine = AmbientMurmurEngine(
             policy=self.policy,
@@ -904,11 +933,17 @@ class ReverieDaemon:
                 activity_murmur = None
 
         # v0.10.0: Embodied state TTL/idle-wander tick & FocusFSM-aware proactive commitment reminder
+        idle_val = float(getattr(snap, "idle_sec", 0.0) or 0.0)
         try:
-            self.embodied_state.tick(idle_sec=float(getattr(snap, "idle_sec", 0.0) or 0.0))
+            self.embodied_state.tick(idle_sec=idle_val)
         except Exception:
             pass
         commitment_reminder = self._proactive_commitment_tick(focus_state=focus_state)
+        morning_briefing_auto = self._auto_morning_briefing_tick(
+            focus_state=focus_state,
+            idle_sec=idle_val,
+            privacy_blocked=False,
+        )
 
         return {
             "status": "ok",
@@ -928,8 +963,61 @@ class ReverieDaemon:
             "self_study": self_study_slice,
             "activity_murmur": activity_murmur,
             "commitment_reminder": commitment_reminder,
+            "morning_briefing_auto": morning_briefing_auto,
             "embodied_state": self.embodied_state.get_state(),
         }
+
+    def _auto_morning_briefing_tick(
+        self,
+        *,
+        focus_state: str,
+        idle_sec: float,
+        privacy_blocked: bool = False,
+        now_ts: float | None = None,
+        local_hour: int | None = None,
+        play_audio: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """朝初回（1日1回）および長時間離席復帰時の自動作戦会議チェック（距離感ガード厳守）。"""
+        ui_lang = str(load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        try:
+            ev = self.morning_briefing.maybe_emit_auto_briefing(
+                focus_state=focus_state,
+                idle_sec=idle_sec,
+                privacy_blocked=privacy_blocked,
+                presence_mode=self.policy.presence_mode,
+                lang=ui_lang,
+                now_ts=now_ts,
+                local_hour=local_hour,
+                storage_frozen=self._is_storage_frozen(),
+            )
+        except Exception:
+            return None
+        if ev is None:
+            return None
+
+        msg = str(ev.get("message") or "")
+        if ev.get("delivery_mode") == "murmur_silent":
+            self.event_bus.publish(
+                "ambient_murmur",
+                {
+                    "kind": "morning_briefing",
+                    "pc_target": "notebook",
+                    "pc_label": "ノートPC" if ui_lang.startswith("ja") else "Notebook",
+                    "murmur_text": msg,
+                    "speak_audio": False,
+                    "briefing_kind": ev.get("kind", "morning"),
+                },
+            )
+        else:
+            self.embodied_state.set_state("eureka", detail="morning_briefing", force=True)
+            self._dispatch_partner_reply_speech(
+                msg,
+                emotion="sparkle",
+                focus_state=focus_state,
+                explicit_play_audio=play_audio,
+                extra_partner_payload={"morning_briefing": ev.get("briefing")},
+            )
+        return ev
 
     def _proactive_commitment_tick(
         self,
@@ -2885,6 +2973,53 @@ class ReverieDaemon:
                 record_turn=True,
             )
 
+        # 2.82 Morning Briefing & Daily Focus Goal pinning (v0.12.0)
+        focus_intent = parse_daily_focus_intent(
+            text,
+            recent_briefing_active=self.morning_briefing.is_recent_briefing_active(),
+        )
+        if isinstance(focus_intent, dict):
+            return self.handle_daily_focus(
+                {
+                    "focus_goal": focus_intent.get("focus_goal") or None,
+                    "status": "achieved" if focus_intent.get("action") == "achieve" else "active",
+                    "project_tag": self.active_project or "",
+                    "lang": body.get("lang"),
+                    "play_audio": explicit_play_audio,
+                },
+                focus_state=focus_state,
+            )
+
+        briefing_intent = parse_morning_briefing_intent(text)
+        if isinstance(briefing_intent, dict):
+            return self.handle_morning_briefing(
+                {
+                    "kind": briefing_intent.get("kind", "morning"),
+                    "lang": body.get("lang"),
+                    "narrate": True,
+                    "play_audio": explicit_play_audio,
+                },
+                focus_state=focus_state,
+                record_turn=True,
+                question_text=text,
+            )
+
+        # 2.84 Explicit-trigger Safe Clipboard Assist (v0.12.0, zero background polling)
+        clip_intent = detect_clipboard_chat_intent(text)
+        if isinstance(clip_intent, dict):
+            return self.handle_clipboard_assist(
+                {
+                    "instruction": clip_intent.get("instruction", text),
+                    "mode": clip_intent.get("mode", "auto"),
+                    "text_override": body.get("clipboard_text_override"),
+                    "lang": body.get("lang"),
+                    "play_audio": explicit_play_audio,
+                    "narrate": True,
+                },
+                focus_state=focus_state,
+                record_turn=True,
+            )
+
         # 2.85 Save last finding (Research / DualBrain / StuckDiagnosis / DailyDigest) to research note
         if is_save_last_research_intent(text) or bool(wm_ref.get("save_finding_intent")):
             last_finding = self.working_memory.get_last_finding()
@@ -2980,8 +3115,40 @@ class ReverieDaemon:
                 "tts": tts_meta,
             }
 
-        # 2.95 Stuck Diagnosis direct route (pasted traceback or follow-up about last error)
+        # 2.94 Spatial & Dev Screen Query v2 (runs before follow-up stuck check so "今の画面のエラー見て" goes to OCR+Stuck)
         stuck_intent = detect_stuck_chat_intent(text, has_last_error=wm_ref.get("last_error") is not None)
+        screen_intent = parse_screen_query_intent(text)
+        if screen_intent.get("is_screen_query") and (
+            not isinstance(stuck_intent, dict) or stuck_intent.get("kind") != "pasted_error"
+        ):
+            screen_body: dict[str, Any] = {
+                "question": text,
+                "window_query": str(body.get("window_query") or screen_intent.get("window_query") or "foreground"),
+                "region_hint": str(body.get("region_hint") or screen_intent.get("region_hint") or "auto"),
+                "speaker_hint": str(body.get("speaker_hint") or screen_intent.get("speaker_hint") or ""),
+                "target_lang": str(body.get("target_lang") or screen_intent.get("target_lang") or "ja"),
+                "style_mode": str(body.get("style_mode") or screen_intent.get("style_mode") or "persona_explain"),
+                "query_mode": str(body.get("query_mode") or screen_intent.get("query_mode") or "dialogue_translate"),
+                "speak_tts": bool(body.get("speak_tts", screen_intent.get("speak_tts", False))),
+                "play_audio": play_audio,
+                "scopes": body.get("scopes"),
+                "image_bmp_base64": body.get("image_bmp_base64"),
+                "precheck_mode": body.get("precheck_mode"),
+                "lang": body.get("lang"),
+            }
+            if "stream_tts" in body and body.get("stream_tts") is not None:
+                screen_body["stream_tts"] = bool(body.get("stream_tts"))
+            res = self.handle_screen_ask(screen_body)
+            reply = str(res.get("reply") or res.get("speech_text") or "")
+            return {
+                "status": res.get("status", "ok"),
+                "route": "screen_query",
+                "reply": reply,
+                "emotion": "curious" if res.get("status") == "ok" else "gentle",
+                "screen_result": res,
+            }
+
+        # 2.95 Stuck Diagnosis direct route (pasted traceback or follow-up about last error)
         if isinstance(stuck_intent, dict):
             last_err = wm_ref.get("last_error")
             if bool(stuck_intent.get("delegate_dual_brain")):
@@ -3028,47 +3195,6 @@ class ReverieDaemon:
                 "reply": reply,
                 "emotion": "curious",
                 "tts": tts_meta,
-            }
-
-        # 3. Spatial screen query intent
-        screen_intent = parse_screen_query_intent(text)
-        if screen_intent.get("is_screen_query"):
-            screen_kwargs: dict[str, Any] = {}
-            if "stream_tts" in body and body.get("stream_tts") is not None:
-                screen_kwargs["stream_tts"] = bool(body.get("stream_tts"))
-            res = self.screen_bridge.ask_screen(
-                question=text,
-                window_query=str(body.get("window_query") or screen_intent.get("window_query") or "foreground"),
-                region_hint=str(body.get("region_hint") or screen_intent.get("region_hint") or "auto"),
-                speaker_hint=str(body.get("speaker_hint") or screen_intent.get("speaker_hint") or ""),
-                target_lang=str(body.get("target_lang") or screen_intent.get("target_lang") or "ja"),
-                style_mode=str(body.get("style_mode") or screen_intent.get("style_mode") or "persona_explain"),
-                speak_tts=bool(body.get("speak_tts", screen_intent.get("speak_tts", False))),
-                play_audio=play_audio,
-                scopes=body.get("scopes"),
-                image_bmp_base64=body.get("image_bmp_base64"),
-                precheck_mode=body.get("precheck_mode"),
-                **screen_kwargs,
-            )
-            reply = str(res.get("speech_text") or "")
-            if res.get("status") == "blocked":
-                reply = "今はプライバシー保護中の画面だから、読み取りを止めてあるよ。必要なら一時アンロックを指示してね。"
-            elif res.get("status") == "ok" and reply:
-                try:
-                    self.working_memory.set_last_finding(
-                        origin="screen_query",
-                        title=text[:80],
-                        summary=reply,
-                        storage_frozen=self._is_storage_frozen(),
-                    )
-                except Exception:
-                    pass
-            return {
-                "status": res.get("status", "ok"),
-                "route": "screen_query",
-                "reply": reply,
-                "emotion": "curious" if res.get("status") == "ok" else "gentle",
-                "screen_result": res,
             }
 
         # 3.5. Async Dual-Brain heavy-task triage
@@ -3509,6 +3635,343 @@ class ReverieDaemon:
             self.embodied_state.clear_state(expected_state="searching")
             raise
 
+    # ------------------------------------------------------------------
+    # Phase 12 (v0.12.0): Morning Briefing, Safe Clipboard Assist & Screen Query v2
+    # ------------------------------------------------------------------
+    def handle_morning_briefing(
+        self,
+        body: dict[str, Any],
+        *,
+        focus_state: str | None = None,
+        record_turn: bool = False,
+        question_text: str = "",
+    ) -> dict[str, Any]:
+        """朝の作戦会議・再開ブリーフィングを実行し、必要に応じて発話・WorkingMemory 記録を行う。"""
+        eff_lang = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        kind = str(body.get("kind") or "morning").strip().lower()
+        narrate = bool(body.get("narrate", True))
+        mark_flag = bool(body.get("mark_briefed", True))
+        explicit_play_audio = body.get("play_audio") if "play_audio" in body else None
+        f_state = focus_state or self.fsm.current_state
+        frozen = self._is_storage_frozen()
+
+        briefing = self.morning_briefing.build_briefing(kind=kind, lang=eff_lang)
+        if mark_flag:
+            self.morning_briefing.mark_briefed(kind=kind, storage_frozen=frozen)
+
+        reply = str(briefing.get("narrative_summary") or "")
+        title = (
+            "朝の作戦会議"
+            if (kind == "morning" and eff_lang.startswith("ja"))
+            else ("作業再開ブリーフィング" if eff_lang.startswith("ja") else f"{kind.title()} Briefing")
+        )
+        try:
+            self.working_memory.set_last_finding(
+                origin="morning_briefing",
+                title=title,
+                summary=reply,
+                storage_frozen=frozen,
+            )
+            self.event_bus.publish(
+                "working_context_updated",
+                {"action": "morning_briefing", "snapshot": self.working_memory.snapshot()},
+            )
+        except Exception:
+            pass
+
+        tts_meta: dict[str, Any] | None = None
+        if narrate and reply:
+            self.embodied_state.set_state("eureka", detail="morning_briefing", force=True)
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="sparkle",
+                focus_state=f_state,
+                explicit_play_audio=explicit_play_audio,
+                extra_partner_payload={"morning_briefing": briefing},
+            )
+
+        if record_turn and not frozen:
+            try:
+                if question_text:
+                    self.db.record_chat_turn("user", question_text, "neutral", self.active_project, [])
+                self.db.record_chat_turn("assistant", reply, "sparkle", self.active_project, [])
+            except Exception:
+                pass
+
+        return {
+            "status": "ok",
+            "route": "morning_briefing",
+            "briefing": briefing,
+            "reply": reply,
+            "emotion": "sparkle",
+            "tts": tts_meta,
+        }
+
+    def handle_daily_focus(
+        self,
+        body: dict[str, Any],
+        *,
+        focus_state: str | None = None,
+    ) -> dict[str, Any]:
+        """今日のフォーカス目標を登録・達成更新し、WorkingMemory へピン留めする。"""
+        eff_lang = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        raw_goal = body.get("focus_goal")
+        focus_goal = str(raw_goal).strip() if raw_goal is not None else None
+        status = str(body.get("status") or "active").strip().lower()
+        proj = str(body.get("project_tag") or self.active_project or "")
+        explicit_play_audio = body.get("play_audio") if "play_audio" in body else None
+        f_state = focus_state or self.fsm.current_state
+        frozen = self._is_storage_frozen()
+
+        plan = self.morning_briefing.set_today_focus_plan(
+            focus_goal=focus_goal,
+            project_tag=proj,
+            status=status,
+            storage_frozen=frozen,
+        )
+        self.event_bus.publish(
+            "working_context_updated",
+            {"action": "daily_focus", "plan": plan, "snapshot": self.working_memory.snapshot()},
+        )
+        goal_txt = str(plan.get("focus_goal") or "")
+        if status == "achieved":
+            reply = (
+                f"おつかれさま！今日の目標『{goal_txt or 'フォーカス目標'}』達成おめでとう！"
+                if eff_lang.startswith("ja")
+                else f'Awesome work! Marked today\'s focus goal ("{goal_txt or "Daily Focus"}") as achieved!'
+            )
+            emo = "proud"
+        else:
+            reply = (
+                f"了解！今日の最優先目標を『{goal_txt}』にピン留めしたよ。一緒に進めていこうね！"
+                if eff_lang.startswith("ja")
+                else f'Pinned today\'s focus goal to "{goal_txt}"! Let\'s tackle it together.'
+            )
+            emo = "cheerful"
+        self.embodied_state.set_state("eureka", detail="daily_focus", force=True)
+        tts_meta = self._dispatch_partner_reply_speech(
+            reply,
+            emotion=emo,
+            focus_state=f_state,
+            explicit_play_audio=explicit_play_audio,
+            extra_partner_payload={"daily_focus_plan": plan},
+        )
+        return {
+            "status": "ok",
+            "route": "daily_focus",
+            "plan": plan,
+            "reply": reply,
+            "emotion": emo,
+            "tts": tts_meta,
+            "working_memory": self.working_memory.snapshot(),
+        }
+
+    def handle_clipboard_assist(
+        self,
+        body: dict[str, Any],
+        *,
+        focus_state: str | None = None,
+        record_turn: bool = False,
+    ) -> dict[str, Any]:
+        """明示トリガー限定の安全クリップボード補助（生秘密鍵は DB/記憶へ 0 bytes 保護）。"""
+        eff_lang = str(body.get("lang") or load_ui_prefs(self.config.runtime_dir).get("lang") or "ja")
+        instruction = str(body.get("instruction") or "").strip()
+        mode = str(body.get("mode") or "auto").strip().lower()
+        text_override = body.get("text_override")
+        narrate = bool(body.get("narrate", True))
+        explicit_play_audio = body.get("play_audio") if "play_audio" in body else None
+        f_state = focus_state or self.fsm.current_state
+        frozen = self._is_storage_frozen()
+
+        res = self.clipboard_assist.assist(
+            instruction=instruction,
+            mode=mode,
+            text_override=str(text_override) if text_override is not None else None,
+            active_project=str(self.active_project or ""),
+            lang=eff_lang,
+            storage_frozen=frozen,
+        )
+        status = str(res.get("status") or "ok")
+        reply = str(res.get("reply") or "")
+        emo = str(res.get("emotion") or ("gentle" if status.startswith("blocked") else "warm"))
+
+        # 秘密鍵・保護窓遮断時は WorkingMemory・DB へ 1 バイトも書かない
+        if status == "ok":
+            self.event_bus.publish(
+                "working_context_updated",
+                {"action": "clipboard_assist", "category": res.get("category"), "snapshot": self.working_memory.snapshot()},
+            )
+            if record_turn and not frozen and reply:
+                try:
+                    self.db.record_chat_turn(
+                        "assistant",
+                        reply,
+                        emo,
+                        self.active_project,
+                        [],
+                    )
+                except Exception:
+                    pass
+
+        tts_meta: dict[str, Any] | None = None
+        if narrate and reply:
+            if status == "ok":
+                self.embodied_state.set_state("eureka", detail="clipboard_assist", force=True)
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion=emo,
+                focus_state=f_state,
+                explicit_play_audio=explicit_play_audio,
+                extra_partner_payload={"clipboard_category": res.get("category")},
+            )
+
+        return {
+            "status": status,
+            "route": "clipboard_assist",
+            "category": res.get("category", "none"),
+            "clipboard_result": res,
+            "reply": reply,
+            "emotion": emo,
+            "tts": tts_meta,
+        }
+
+    def handle_screen_ask(self, body: dict[str, Any]) -> dict[str, Any]:
+        """ScreenQueryBridge v2: 画面 OCR 結果からの StuckDiagnosisEngine 自動突合＆WorkingMemory 直結。"""
+        question = str(body.get("question") or "")
+        intent = parse_screen_query_intent(question) if question else {}
+        query_mode = str(body.get("query_mode") or intent.get("query_mode") or "dialogue_translate")
+        eff_lang = str(
+            body.get("lang")
+            or body.get("target_lang")
+            or load_ui_prefs(self.config.runtime_dir).get("lang")
+            or "ja"
+        )
+        known_keys = {
+            "question",
+            "window_query",
+            "region_hint",
+            "speaker_hint",
+            "target_lang",
+            "style_mode",
+            "speak_tts",
+            "play_audio",
+            "scopes",
+            "image_bmp_base64",
+            "precheck_mode",
+            "stream_tts",
+            "query_mode",
+            "lang",
+        }
+        extra: dict[str, Any] = {k: v for k, v in body.items() if k not in known_keys}
+        extra["query_mode"] = query_mode
+        if "stream_tts" in body and body.get("stream_tts") is not None:
+            extra["stream_tts"] = bool(body.get("stream_tts"))
+
+        res = self.screen_bridge.ask_screen(
+            question=question,
+            window_query=str(body.get("window_query") or intent.get("window_query") or "foreground"),
+            region_hint=str(body.get("region_hint") or intent.get("region_hint") or "auto"),
+            speaker_hint=str(body.get("speaker_hint") or intent.get("speaker_hint") or ""),
+            target_lang=str(body.get("target_lang") or intent.get("target_lang") or "ja"),
+            style_mode=str(body.get("style_mode") or intent.get("style_mode") or "persona_explain"),
+            speak_tts=bool(body.get("speak_tts", intent.get("speak_tts", False))),
+            play_audio=bool(body.get("play_audio", False)),
+            scopes=body.get("scopes"),
+            image_bmp_base64=body.get("image_bmp_base64"),
+            precheck_mode=body.get("precheck_mode"),
+            **extra,
+        )
+
+        reply = str(res.get("speech_text") or "")
+        if res.get("status") == "blocked":
+            reply = (
+                "今はプライバシー保護中の画面だから、読み取りを止めてあるよ。必要なら一時アンロックを指示してね。"
+                if eff_lang.startswith("ja")
+                else "Screen reading is paused for a privacy-protected window. Grant a temporary unlock if needed."
+            )
+            res["reply"] = reply
+            return res
+
+        if res.get("status") == "ok":
+            frozen = self._is_storage_frozen()
+            ocr_text = str(res.get("ocr_text") or "").strip()
+            combined_screen_text = "\n".join(x for x in (ocr_text, reply) if x).strip()
+
+            has_error_sig = bool(
+                combined_screen_text
+                and (
+                    query_mode == "error_diagnose"
+                    or (detect_stuck_chat_intent(combined_screen_text) or {}).get("kind") == "pasted_error"
+                    or bool(
+                        re.search(
+                            r"Traceback|Exception|Error:|FAILED|error\s+(?:CS|TS|C|E)\d+|SyntaxError|TypeError|ValueError|ImportError|ModuleNotFoundError",
+                            combined_screen_text,
+                        )
+                    )
+                )
+            )
+            if has_error_sig and combined_screen_text:
+                try:
+                    diag = self.stuck_assist.diagnose_error(
+                        combined_screen_text,
+                        active_project=self.active_project,
+                        lang=eff_lang,
+                    )
+                    diag_dict = diag.to_dict()
+                    res["stuck_diagnosis"] = diag_dict
+                    advice = str(
+                        diag_dict.get("quick_advice_ja") if eff_lang.startswith("ja") else diag_dict.get("quick_advice_en")
+                    ).strip()
+                    if advice:
+                        reply = f"{reply}\n{advice}".strip() if (reply and advice not in reply) else advice
+                        res["speech_text"] = reply
+                    self.working_memory.set_last_error(
+                        {
+                            "fingerprint": diag_dict.get("fingerprint", ""),
+                            "error_kind": diag_dict.get("error_kind", "generic_error"),
+                            "exception_line": diag_dict.get("exception_line", ""),
+                            "file_hint": diag_dict.get("file_hint", ""),
+                            "line_no": diag_dict.get("line_no"),
+                            "log_name": "screen_query",
+                            "candidate_fix": (
+                                (diag_dict.get("past_resolution") or {}).get("resolution_note", "")
+                                if isinstance(diag_dict.get("past_resolution"), dict)
+                                else ""
+                            ),
+                        },
+                        storage_frozen=frozen,
+                    )
+                    self.event_bus.publish(
+                        "stuck_diagnosis_ready",
+                        {
+                            "fingerprint": diag_dict.get("fingerprint", ""),
+                            "error_kind": diag_dict.get("error_kind", "generic_error"),
+                            "quick_advice": advice,
+                            "source": "screen_query",
+                        },
+                    )
+                except Exception:
+                    pass
+
+            summary_for_wm = reply or ocr_text[:300]
+            if summary_for_wm:
+                try:
+                    self.working_memory.set_last_finding(
+                        origin="screen_query",
+                        title=(question or "画面確認")[:80],
+                        summary=summary_for_wm,
+                        storage_frozen=frozen,
+                    )
+                    self.event_bus.publish(
+                        "working_context_updated",
+                        {"action": "screen_query", "snapshot": self.working_memory.snapshot()},
+                    )
+                except Exception:
+                    pass
+
+        res["reply"] = reply
+        return res
+
     def _build_handler_class(self) -> type[BaseHTTPRequestHandler]:
         daemon = self
 
@@ -3868,6 +4331,18 @@ class ReverieDaemon:
                             lang=eff_lang,
                         )
                         self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/v1/briefing/morning":
+                        lang_b = (query.get("lang") or [None])[0]
+                        kind_b = str((query.get("kind") or ["morning"])[0] or "morning").strip()
+                        eff_lang_b = (
+                            str(lang_b).strip()
+                            if isinstance(lang_b, str) and lang_b.strip()
+                            else str(load_ui_prefs(daemon.config.runtime_dir).get("lang") or "ja")
+                        )
+                        res_b = daemon.morning_briefing.build_briefing(kind=kind_b, lang=eff_lang_b)
+                        self._send_json(HTTPStatus.OK, res_b)
                         return
 
                     if path == "/v1/murmurs/recent":
@@ -4234,41 +4709,7 @@ class ReverieDaemon:
                         return
 
                     if path == "/v1/sensory/screen_ask":
-                        extra = {
-                            k: v
-                            for k, v in body.items()
-                            if k
-                            not in {
-                                "question",
-                                "window_query",
-                                "region_hint",
-                                "speaker_hint",
-                                "target_lang",
-                                "style_mode",
-                                "speak_tts",
-                                "play_audio",
-                                "scopes",
-                                "image_bmp_base64",
-                                "precheck_mode",
-                                "stream_tts",
-                            }
-                        }
-                        if "stream_tts" in body and body.get("stream_tts") is not None:
-                            extra["stream_tts"] = bool(body.get("stream_tts"))
-                        res = daemon.screen_bridge.ask_screen(
-                            question=str(body.get("question") or ""),
-                            window_query=str(body.get("window_query") or "foreground"),
-                            region_hint=str(body.get("region_hint") or "auto"),
-                            speaker_hint=str(body.get("speaker_hint") or ""),
-                            target_lang=str(body.get("target_lang") or "ja"),
-                            style_mode=str(body.get("style_mode") or "persona_explain"),
-                            speak_tts=bool(body.get("speak_tts", False)),
-                            play_audio=bool(body.get("play_audio", False)),
-                            scopes=body.get("scopes"),
-                            image_bmp_base64=body.get("image_bmp_base64"),
-                            precheck_mode=body.get("precheck_mode"),
-                            **extra,
-                        )
+                        res = daemon.handle_screen_ask(body)
                         self._send_json(HTTPStatus.OK, res)
                         return
 
@@ -5024,6 +5465,21 @@ class ReverieDaemon:
                             storage_frozen=daemon._is_storage_frozen(),
                         )
                         self._send_json(HTTPStatus.OK, {"status": "ok", **learn_res})
+                        return
+
+                    if path == "/v1/briefing/morning":
+                        res_mb = daemon.handle_morning_briefing(body)
+                        self._send_json(HTTPStatus.OK, res_mb)
+                        return
+
+                    if path == "/v1/briefing/focus":
+                        res_df = daemon.handle_daily_focus(body)
+                        self._send_json(HTTPStatus.OK, res_df)
+                        return
+
+                    if path == "/v1/assist/clipboard":
+                        res_ca = daemon.handle_clipboard_assist(body)
+                        self._send_json(HTTPStatus.OK, res_ca)
                         return
 
                     if path == "/v1/memory/working_context/clear":

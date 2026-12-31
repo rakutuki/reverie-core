@@ -315,6 +315,16 @@ class EpisodesDB:
                     expires_at   REAL NOT NULL,
                     updated_at   REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS daily_focus_plans (
+                    plan_date    TEXT PRIMARY KEY,
+                    focus_goal   TEXT NOT NULL DEFAULT '',
+                    project_tag  TEXT NOT NULL DEFAULT '',
+                    status       TEXT NOT NULL DEFAULT 'active',
+                    briefed_at   REAL NOT NULL DEFAULT 0.0,
+                    last_kind    TEXT NOT NULL DEFAULT 'morning',
+                    updated_at   REAL NOT NULL
+                );
                 """
             )
             cols = {
@@ -2374,6 +2384,119 @@ class EpisodesDB:
             cur = self._conn.execute("DELETE FROM working_memory_state")
             self._conn.commit()
             return int(cur.rowcount)
+
+    # --- Daily Focus Plans & Morning Briefing Ledger (v0.12.0) ---
+
+    def get_daily_focus_plan(self, plan_date: str | None = None) -> dict[str, Any] | None:
+        """指定日（既定はローカル当日 YYYY-MM-DD）のフォーカス目標・作戦会議記録を取得する。"""
+        pdate = str(plan_date or time.strftime("%Y-%m-%d", time.localtime())).strip()[:10]
+        if not pdate:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT plan_date, focus_goal, project_tag, status, briefed_at, last_kind, updated_at
+                FROM daily_focus_plans
+                WHERE plan_date = ?
+                """,
+                (pdate,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "plan_date": str(row["plan_date"]),
+                "focus_goal": str(row["focus_goal"] or ""),
+                "project_tag": str(row["project_tag"] or ""),
+                "status": str(row["status"] or "active"),
+                "briefed_at": float(row["briefed_at"] or 0.0),
+                "last_kind": str(row["last_kind"] or "morning"),
+                "updated_at": float(row["updated_at"] or 0.0),
+            }
+
+    def upsert_daily_focus_plan(
+        self,
+        *,
+        plan_date: str | None = None,
+        focus_goal: str | None = None,
+        project_tag: str | None = None,
+        status: str | None = None,
+        briefed_at: float | None = None,
+        last_kind: str | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """日次フォーカス目標を非破壊・スクラブ済で保存／更新する。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        pdate = str(plan_date or time.strftime("%Y-%m-%d", time.localtime(now))).strip()[:10]
+        existing = self.get_daily_focus_plan(pdate) or {
+            "plan_date": pdate,
+            "focus_goal": "",
+            "project_tag": "",
+            "status": "active",
+            "briefed_at": 0.0,
+            "last_kind": "morning",
+            "updated_at": now,
+        }
+        new_goal = (
+            _scrub_commitment_text(focus_goal, max_len=160)
+            if focus_goal is not None
+            else str(existing["focus_goal"])
+        )
+        new_proj = (
+            _scrub_commitment_text(project_tag, max_len=64)
+            if project_tag is not None
+            else str(existing["project_tag"])
+        )
+        norm_status = str(status if status is not None else existing["status"]).strip().lower()
+        if norm_status not in ("active", "achieved", "carried_over"):
+            norm_status = "active"
+        new_briefed = float(briefed_at) if briefed_at is not None else float(existing["briefed_at"])
+        norm_kind = str(last_kind if last_kind is not None else existing["last_kind"]).strip().lower()
+        if norm_kind not in ("morning", "resume", "manual"):
+            norm_kind = "morning"
+
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO daily_focus_plans (
+                    plan_date, focus_goal, project_tag, status, briefed_at, last_kind, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(plan_date) DO UPDATE SET
+                    focus_goal = excluded.focus_goal,
+                    project_tag = excluded.project_tag,
+                    status = excluded.status,
+                    briefed_at = excluded.briefed_at,
+                    last_kind = excluded.last_kind,
+                    updated_at = excluded.updated_at
+                """,
+                (pdate, new_goal, new_proj, norm_status, new_briefed, norm_kind, now),
+            )
+            self._conn.commit()
+        return {
+            "plan_date": pdate,
+            "focus_goal": new_goal,
+            "project_tag": new_proj,
+            "status": norm_status,
+            "briefed_at": new_briefed,
+            "last_kind": norm_kind,
+            "updated_at": now,
+        }
+
+    def mark_daily_briefed(
+        self,
+        *,
+        plan_date: str | None = None,
+        kind: str = "morning",
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """当日の作戦会議実施時刻・種別を記録する（既存 focus_goal / status は保持）。"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        return self.upsert_daily_focus_plan(
+            plan_date=plan_date,
+            briefed_at=now,
+            last_kind=kind,
+            now_ts=now,
+        )
 
     def close(self) -> None:
         """SQLite 接続を閉じる。"""

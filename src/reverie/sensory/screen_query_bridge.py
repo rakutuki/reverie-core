@@ -34,12 +34,24 @@ _REGION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 _SCREEN_KEYWORDS = re.compile(
-    r"画面|スクリーン|字幕|ディスプレイ|\bscreen\b|\bsubtitles?\b|\bcaptions?\b|on[\s-]screen",
+    r"画面|スクリーン|字幕|ディスプレイ|ダイアログ|\bscreen\b|\bsubtitles?\b|\bcaptions?\b|on[\s-]screen|\bdialog\b",
     re.I,
 )
 _ACTION_KEYWORDS = re.compile(
     r"訳|翻訳|言って|言っている|言ってる|言う|なんて|何て|何と|なんと|教えて|読んで|読み上げ|しゃべ|喋|話し|"
-    r"translate|saying|\bsays?\b|\bsaid\b|\bread\b|\btell\b|\bwhat\b|\bspeak\b",
+    r"見て|確認|診断|原因|直|解決|まとめ|要約|整理|"
+    r"translate|saying|\bsays?\b|\bsaid\b|\bread\b|\btell\b|\bwhat\b|\bspeak\b|"
+    r"\bcheck\b|\bdiagnose\b|\bfix\b|\bexplain\b|\bsummarize\b|\bsummary\b",
+    re.I,
+)
+_ERROR_QUERY_KEYWORDS = re.compile(
+    r"エラー|例外|失敗|クラッシュ|不具合|バグ|警告|ダイアログ|原因|どう直|直し方|解決|"
+    r"\berror\b|\bexception\b|\bfail(?:ed|ure)?\b|\bcrash\b|\bdiagnose\b|\bdebug\b|\bfix\b|\btraceback\b",
+    re.I,
+)
+_SUMMARIZE_QUERY_KEYWORDS = re.compile(
+    r"要約|要点|まとめ|整理|内容を教えて|何が書い|何が表示|"
+    r"\bsummarize\b|\bsummary\b|\bkey\s+points?\b|\bwhat['’]?s\s+on\s+(?:my\s+)?screen\b",
     re.I,
 )
 _TTS_KEYWORDS = re.compile(
@@ -98,15 +110,22 @@ def _extract_speaker(text: str) -> str:
 
 
 def parse_screen_query_intent(text: str) -> dict[str, Any]:
-    """画面クエリ文から意図を抽出する。"""
+    """画面クエリ文から意図を抽出する（v2: dialogue_translate / error_diagnose / screen_summarize）。"""
     text = text if isinstance(text, str) else ""
     region_hint = _detect_region(text)
     has_screen = bool(_SCREEN_KEYWORDS.search(text))
     has_action = bool(_ACTION_KEYWORDS.search(text))
     has_region = region_hint != "auto"
     is_query = has_action and (has_screen or has_region)
+    if _ERROR_QUERY_KEYWORDS.search(text):
+        query_mode = "error_diagnose"
+    elif _SUMMARIZE_QUERY_KEYWORDS.search(text):
+        query_mode = "screen_summarize"
+    else:
+        query_mode = "dialogue_translate"
     return {
         "is_screen_query": bool(is_query),
+        "query_mode": query_mode,
         "window_query": "foreground",
         "region_hint": region_hint,
         "speaker_hint": _extract_speaker(text) if text else "",
@@ -312,8 +331,11 @@ class ScreenQueryBridge:
         priority: str = "p0",
         **extra: Any,
     ) -> dict[str, Any]:
+        query_mode = str(extra.pop("query_mode", "") or "")
         if question:
             intent = parse_screen_query_intent(question)
+            if not query_mode:
+                query_mode = str(intent.get("query_mode") or "dialogue_translate")
             if region_hint in ("", "auto"):
                 region_hint = intent["region_hint"]
             if not speaker_hint:
@@ -324,6 +346,7 @@ class ScreenQueryBridge:
                 style_mode = "literal_clean"
             if not speak_tts:
                 speak_tts = intent["speak_tts"]
+        query_mode = query_mode or "dialogue_translate"
         region_hint = region_hint or "auto"
         style_mode = style_mode or "persona_explain"
         target_lang = target_lang or "ja"
@@ -426,8 +449,22 @@ class ScreenQueryBridge:
 
         audio_meta = _extract_audio_meta(tts, hud_event, resp)
 
+        raw_ocr_candidates: list[str] = []
+        for k in ("ocr_text", "raw_text", "detected_text", "source_text"):
+            v = resp.get(k)
+            if isinstance(v, str) and v.strip():
+                raw_ocr_candidates.append(v.strip())
+        if isinstance(source_text, str) and source_text.strip() and source_text.strip() not in raw_ocr_candidates:
+            raw_ocr_candidates.append(source_text.strip())
+        for blk in _collect_blocks(resp):
+            bt = _block_text(blk).strip()
+            if bt and bt not in raw_ocr_candidates:
+                raw_ocr_candidates.append(bt)
+        ocr_text = scrub_sensitive_text("\n".join(raw_ocr_candidates))[:4000] if raw_ocr_candidates else ""
+
         result = {
             "status": "offline_degraded" if offline else "ok",
+            "query_mode": query_mode,
             "ocr_called": True,
             "precheck_ms": precheck_ms,
             "precheck_mode": precheck_used,
@@ -437,6 +474,7 @@ class ScreenQueryBridge:
             "style_mode": style_mode,
             "selected_block": selected_block,
             "translation": translation,
+            "ocr_text": ocr_text,
             "speech_text": translated_text,
             "tts": tts,
             "hud_event": hud_event,

@@ -1068,6 +1068,14 @@ class ReverieNativePartnerApp:
             row_chat_hdr, text="", style="Dark.TButton", command=self._on_diagnose_stuck
         )
         self.btn_diagnose_stuck.pack(side="right", padx=(4, 0))
+        self.btn_clipboard_assist = ttk.Button(
+            row_chat_hdr, text="", style="Dark.TButton", command=self._on_clipboard_assist
+        )
+        self.btn_clipboard_assist.pack(side="right", padx=(4, 0))
+        self.btn_morning_briefing = ttk.Button(
+            row_chat_hdr, text="", style="Dark.TButton", command=self._on_morning_briefing
+        )
+        self.btn_morning_briefing.pack(side="right", padx=(4, 0))
         self.lbl_wm_status = ttk.Label(row_chat_hdr, text="", style="CardMuted.TLabel")
         self.lbl_wm_status.pack(side="right", padx=(8, 4))
         self._wm_summary: dict[str, Any] = {}
@@ -1567,6 +1575,8 @@ class ReverieNativePartnerApp:
             (self.btn_overlay_reset_pos, "btn_overlay_reset_pos"),
             (self.chk_overlay_hover_fade, "chk_overlay_hover_fade"),
             (self.lbl_sec_chat, "sec_quick_chat"),
+            (self.btn_morning_briefing, "btn_morning_briefing"),
+            (self.btn_clipboard_assist, "btn_clipboard_assist"),
             (self.btn_diagnose_stuck, "btn_diagnose_stuck"),
             (self.btn_reset_context, "btn_reset_context"),
             (self.btn_send_chat, "btn_send"),
@@ -2398,6 +2408,56 @@ class ReverieNativePartnerApp:
                 method="POST",
                 payload={"hours": 24, "narrate": True, "crystallize": False, "lang": self.lang},
                 timeout_sec=30.0,
+            ),
+            _done,
+        )
+
+    def _on_morning_briefing(self) -> None:
+        self.lbl_partner_feedback.configure(text=t("chat_briefing_loading", self.lang))
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                self.lbl_partner_feedback.configure(text=t("msg_offline_err", self.lang))
+                return
+            _code, body = res
+            reply = str(
+                body.get("reply")
+                or (body.get("briefing") or {}).get("narrative_summary")
+                or "(no briefing)"
+            )
+            self._append_chat_line(f"Reverie ({t('btn_morning_briefing', self.lang)}): {reply}")
+            self.lbl_partner_feedback.configure(text=t("msg_action_ok", self.lang))
+            self._refresh_working_context()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/briefing/morning",
+                method="POST",
+                payload={"kind": "manual", "narrate": True, "lang": self.lang},
+                timeout_sec=20.0,
+            ),
+            _done,
+        )
+
+    def _on_clipboard_assist(self) -> None:
+        self.lbl_partner_feedback.configure(text=t("chat_clipboard_loading", self.lang))
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None or not res:
+                self.lbl_partner_feedback.configure(text=t("msg_offline_err", self.lang))
+                return
+            _code, body = res
+            reply = str(body.get("reply") or "(clipboard empty)")
+            self._append_chat_line(f"Reverie ({t('btn_clipboard_assist', self.lang)}): {reply}")
+            self.lbl_partner_feedback.configure(text=t("msg_action_ok", self.lang))
+            self._refresh_working_context()
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/assist/clipboard",
+                method="POST",
+                payload={"instruction": "", "mode": "auto", "lang": self.lang},
+                timeout_sec=20.0,
             ),
             _done,
         )
@@ -3845,7 +3905,7 @@ def run_headless_self_check() -> dict[str, Any]:
                     200,
                     {
                         "status": "ok",
-                        "version": "0.11.0",
+                        "version": "0.12.0",
                         "focus_state": "MICRO_PAUSE",
                         "active_project": "demo-project",
                         "policy": {

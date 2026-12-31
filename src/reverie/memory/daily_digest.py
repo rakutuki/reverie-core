@@ -417,6 +417,23 @@ class DailyDigestEngine:
             ],
         }
 
+        # 4.6) Daily focus plan (v0.12.0 Morning Briefing continuity)
+        daily_focus_plan: dict[str, Any] | None = None
+        if callable(getattr(self.db, "get_daily_focus_plan", None)):
+            try:
+                pdate = time.strftime("%Y-%m-%d", time.localtime(now))
+                raw_plan = self.db.get_daily_focus_plan(pdate)
+                if isinstance(raw_plan, dict) and raw_plan.get("focus_goal"):
+                    daily_focus_plan = {
+                        "plan_date": str(raw_plan.get("plan_date") or pdate),
+                        "focus_goal": _clean_digest_text(str(raw_plan.get("focus_goal") or ""), max_len=120),
+                        "project_tag": _clean_digest_text(str(raw_plan.get("project_tag") or ""), max_len=48),
+                        "status": str(raw_plan.get("status") or "active"),
+                        "briefed_at": float(raw_plan.get("briefed_at") or 0.0),
+                    }
+            except Exception:
+                daily_focus_plan = None
+
         # 5) Deterministic warm narrative summary (3-5 concise sentences, JA/EN)
         narrative_summary = self._build_narrative(
             hours=h_val,
@@ -424,6 +441,7 @@ class DailyDigestEngine:
             growth=self_study_growth,
             habits_info=confirmed_habits_and_topics,
             commitments_info=secretary_commitments,
+            daily_focus_plan=daily_focus_plan,
             lang=norm_lang,
         )
 
@@ -434,6 +452,7 @@ class DailyDigestEngine:
             growth=self_study_growth,
             habits_info=confirmed_habits_and_topics,
             commitments_info=secretary_commitments,
+            daily_focus_plan=daily_focus_plan,
             lang=norm_lang,
             max_chars=680,
         )
@@ -453,6 +472,7 @@ class DailyDigestEngine:
             "self_study_growth": self_study_growth,
             "confirmed_habits_and_topics": confirmed_habits_and_topics,
             "secretary_commitments": secretary_commitments,
+            "daily_focus_plan": daily_focus_plan,
             "narrative_summary": narrative_summary,
             "prompt_digest_block": prompt_digest_block,
         }
@@ -465,6 +485,7 @@ class DailyDigestEngine:
         growth: dict[str, Any],
         habits_info: dict[str, Any],
         commitments_info: dict[str, Any] | None = None,
+        daily_focus_plan: dict[str, Any] | None = None,
         lang: str,
     ) -> str:
         is_ja = lang == "ja"
@@ -592,6 +613,21 @@ class DailyDigestEngine:
                 extra = f' (top: "{top_title}")' if top_title else ""
                 sentences.append(f"You have {open_c} open task(s) on your list{extra}.")
 
+        # Sentence 6: Morning focus goal continuity (v0.12.0)
+        if isinstance(daily_focus_plan, dict) and daily_focus_plan.get("focus_goal"):
+            fg = str(daily_focus_plan["focus_goal"])
+            st = str(daily_focus_plan.get("status") or "active")
+            if st == "achieved":
+                if is_ja:
+                    sentences.append(f"朝決めた今日の目標『{fg}』も達成できたね、おつかれさま！")
+                else:
+                    sentences.append(f'You also achieved today\'s focus goal "{fg}"—awesome work!')
+            else:
+                if is_ja:
+                    sentences.append(f"朝決めた今日の目標『{fg}』も引き続き見守っているよ。")
+                else:
+                    sentences.append(f'Your focus goal for today ("{fg}") is still pinned on our board.')
+
         return _clean_digest_text(" ".join(sentences), max_len=640)
 
     def _build_prompt_digest_block(
@@ -602,6 +638,7 @@ class DailyDigestEngine:
         growth: dict[str, Any],
         habits_info: dict[str, Any],
         commitments_info: dict[str, Any] | None = None,
+        daily_focus_plan: dict[str, Any] | None = None,
         lang: str,
         max_chars: int = 680,
     ) -> str:
@@ -650,6 +687,11 @@ class DailyDigestEngine:
             titles = [str(it.get("title") or "")[:36] for it in (cmt.get("items") or [])[:3] if it.get("title")]
             t_part = " [" + " / ".join(titles) + "]" if titles else ""
             lines.append(f"- Commitments: open={open_c}, done={done_c}{t_part}")
+
+        if isinstance(daily_focus_plan, dict) and daily_focus_plan.get("focus_goal"):
+            lines.append(
+                f"- DailyFocus({daily_focus_plan.get('status', 'active')}): {str(daily_focus_plan['focus_goal'])[:64]}"
+            )
 
         # Preserve newlines while applying strict per-line scrub & hard < 700 cap
         clean_lines = [_clean_digest_text(ln, max_len=200) for ln in lines if ln.strip()]

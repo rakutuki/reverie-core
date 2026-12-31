@@ -1,4 +1,4 @@
-# reverie-core — Master Architecture & Governance Specification (v0.11.0+ & Embodied Companion Roadmap Edition)
+# reverie-core — Master Architecture & Governance Specification (v0.12.0+ & Embodied Companion Roadmap Edition)
 
 ## 1. ビジョンと背景：なぜ「喋りながら裏で考え、静かに知識を蓄え、家庭内 PC を横断して寄り添う常駐パートナー」か
 
@@ -262,8 +262,9 @@
 | **Phase 7〜8** | `v0.7.4`〜`v0.8.0` | **完了 (`4b1e613`)** | Win32 ピクセル透過・`Alt+Shift+L` マウス完全貫通マスコット・マルチモデル切替・Engram TTS × 50 Hz 5母音口パク＆返信吹き出し完全同期・マルチモニタ安全復元付き座標／足元スケール永続化（17/17 スイート PASS） |
 | **Phase 9〜9.1** | `v0.9.0`〜`v0.9.1` | **完了 (`85e104c`)** | 1.7万件超シャード×マルチ PC 行動の 3層統合想起・多ターン連続性・`< 15 ms` `DailyDigestEngine`・行動忘却 UI・**ゼロ CDN WebGL2 VRM 1.0 ランタイム完成（A ポーズ・再遷移・2パス22拘束・全22感情＆Override準拠）**（17/17 スイート PASS） |
 | **Horizon 1 / Phase 10** | `v0.10.0` | **完了 (`905ace7`)** | **「2D＋アシスタント知能の成長」第 1 マイルストーン**：SSRF 防御付き `ResearchEngine`（URL／公開ポスト 3 段読解・オプトイン軽量 Web・多拡張子ローカルコード＋17k シャード・`DualBrain` 根拠注入・ワンターンノート保存連携）、日英自然言語 `CommitmentLedger`（約束・タスク＆`FocusFSM` 配慮型リマインド・`ActionRunner` ロールバック・`DailyDigest` 統合・C: `100.0 GB` 床保護）、および **`embodied_state`（行動意図ステートバス）** の 2.5D オーバーレイ／Web Avatar／Web HUD／Native GUI 実配線（18/18 スイート PASS） |
-| **Horizon 1 / Phase 11** | `v0.11.0` | **完了（現行版）** | **「2D＋アシスタント知能の成長」第 2 マイルストーン**：`BuildLogWatcher` v2（多言語 10 パターン・40 行 Head+Tail トレースバック捕捉・正規化 `error_fingerprint`・Path Jail 厳守ログ自動発見）× **`StuckDiagnosisEngine`**（過去解決メモ `[E1]`＋該当ソース ±10 行 `[E2]`＋17k コーパス `[E3]` の `< 25 ms` 3 点突合・自然言語解決策学習・`murmur_observer` テキスト助け舟）× **`WorkingMemoryScratchpad`**（5 スロット TTL＋DB 復元・ルート横断指示語展開・全ルート統一ノート保存・4 ブロック `<= 1,600 文字` NPU 予算厳守）（19/19 スイート PASS） |
-| **Horizon 1（継続育成）** | `v0.11.x`〜 | **継続強化** | 対話推論・長期記憶・自律調査と能動タスク補助のさらなる深化 |
+| **Horizon 1 / Phase 11** | `v0.11.0` | **完了 (`89856f3`)** | **「2D＋アシスタント知能の成長」第 2 マイルストーン**：`BuildLogWatcher` v2（多言語 10 パターン・40 行 Head+Tail トレースバック捕捉・正規化 `error_fingerprint`・Path Jail 厳守ログ自動発見）× **`StuckDiagnosisEngine`**（過去解決メモ `[E1]`＋該当ソース ±10 行 `[E2]`＋17k コーパス `[E3]` の `< 25 ms` 3 点突合・自然言語解決策学習・`murmur_observer` テキスト助け舟）× **`WorkingMemoryScratchpad`**（5 スロット TTL＋DB 復元・ルート横断指示語展開・全ルート統一ノート保存・4 ブロック `<= 1,600 文字` NPU 予算厳守）（19/19 スイート PASS） |
+| **Horizon 1 / Phase 12** | `v0.12.0` | **完了（現行版）** | **「2D＋アシスタント知能の成長」第 3 マイルストーン**：`< 15 ms` **`MorningBriefingEngine`**（`daily_focus_plans`・1 ターン目標ピン留め・`DailyDigest` 連動・距離感厳守の朝初回＆3 時間離席復帰自動開始）× 背景監視ゼロの明示トリガー限定 **`ClipboardAssist`**（`Alt+Shift+C`・64-bit 安全 Win32 単発読取・生秘密鍵 `0 bytes` 3 重遮断・4 種自動トリアージ）× **`ScreenQueryBridge` v2**（画面 OCR → `StuckDiagnosisEngine`＋`WorkingMemory` 直結）（20/20 スイート PASS） |
+| **Horizon 1（継続育成）** | `v0.12.x`〜 | **継続強化** | 対話推論・長期記憶・自律調査と能動タスク補助のさらなる深化 |
 | **Horizon 2 / Step 3D-1** | 将来拡張 1 | 計画定義済 | **3D 透過オーバーレイ描画**：追加依存ゼロの Windows 標準 `d3d11.dll` + DirectComposition サイドカー（`reverie.overlay_3d`）によるデスクトップ透過・クリック貫通 3D VRM 表示（ゲーム時 2.5D 自動退避付き） |
 | **Horizon 2 / Step 3D-2** | 将来拡張 2 | 計画定義済 | **行動ゾーン移動・多角度ポーズ**：透明ステージゾーン内での左右歩行・横／後ろ向き回転・着座・待機ポーズバリエーションと `VRMC_springBone` 髪／衣装揺れ物理 |
 | **Horizon 2 / Step 3D-3** | 将来拡張 3 | 計画定義済 | **状態連動の生きているアクション ＆ 上位身体連携**：`embodied_state`（`searching` / `thinking` / `eureka` 等）と完全連動した調べ物・思考・喜びの全身仕草、および C# SDK 外部リッチ 3D 身体との共通プロトコル連携 |

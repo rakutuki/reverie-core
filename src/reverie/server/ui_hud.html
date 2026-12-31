@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Reverie — Ambient Companion HUD v0.11.0</title>
+<title>Reverie — Ambient Companion HUD v0.12.0</title>
 <style>
 :root {
   --bg: #0b0f1a;
@@ -304,7 +304,7 @@ details summary {
     <div class="brand">
       <span id="connDot" class="dot"></span>
       <span>Reverie</span>
-      <span class="badge ver">v0.11.0</span>
+      <span class="badge ver">v0.12.0</span>
       <span id="focusBadge" class="badge">MICRO_PAUSE</span>
       <span id="embodiedBadge" class="badge hidden"></span>
       <span id="projectBadge" class="badge">project: -</span>
@@ -353,6 +353,8 @@ details summary {
 
   <div class="card quick-bar">
     <button id="btnScreenAsk" class="btn primary" type="button">👁 画面を聞く</button>
+    <button id="btnBriefing" class="btn" type="button">☀ 作戦会議</button>
+    <button id="btnClipboard" class="btn" type="button">📋 クリップボード</button>
     <button id="btnDailyDigest" class="btn" type="button">📝 今日のふりかえり</button>
     <button id="btnVoiceToggle" class="btn" type="button">🎙 音声通訳 / 雑談</button>
     <button id="btnBargeIn" class="btn danger" type="button">🔇 Barge-In</button>
@@ -377,7 +379,7 @@ details summary {
   <div id="wmCard" class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
       <span id="wmSummary" class="meta-line">文脈: 待機中</span>
-      <span><button id="btnWmDiag" class="btn sm" type="button">診断</button> <button id="btnWmReset" class="btn sm" type="button">Reset</button></span>
+      <span><button id="btnSetFocus" class="btn sm" type="button">目標</button> <button id="btnWmDiag" class="btn sm" type="button">診断</button> <button id="btnWmReset" class="btn sm" type="button">Reset</button></span>
     </div>
     <div id="stuckMini" class="hidden" style="margin-top:4px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
       <span id="stuckErrLine" class="meta-line"></span>
@@ -485,6 +487,8 @@ details summary {
     ja: {
       langBtn: "日本語 | EN",
       screenAsk: "👁 画面を聞く",
+      briefing: "☀ 作戦会議",
+      clipboard: "📋 クリップボード",
       dailyDigest: "📝 今日のふりかえり",
       digestBusy: "今日のふりかえりを集計中...",
       memBoth: "[記憶参照: {n}シャード・直近行動ログ]",
@@ -507,6 +511,8 @@ details summary {
     en: {
       langBtn: "EN | 日本語",
       screenAsk: "👁 Screen Ask",
+      briefing: "☀ Briefing",
+      clipboard: "📋 Clipboard",
       dailyDigest: "📝 Daily Digest",
       digestBusy: "Building daily digest...",
       memBoth: "[Memory: {n} shards + activity log]",
@@ -546,6 +552,8 @@ details summary {
     const s = HUD_I18N[uiLang];
     document.getElementById("btnLang").textContent = s.langBtn;
     document.getElementById("btnScreenAsk").textContent = s.screenAsk;
+    document.getElementById("btnBriefing").textContent = s.briefing;
+    document.getElementById("btnClipboard").textContent = s.clipboard;
     document.getElementById("btnDailyDigest").textContent = s.dailyDigest;
     document.getElementById("btnVoiceToggle").textContent = s.voiceToggle;
     document.getElementById("btnBargeIn").textContent = s.bargeIn;
@@ -1281,6 +1289,7 @@ details summary {
       if (cs.length) p.push((ja ? "制約:" : "Rules:") + cs.join("/").slice(0, 36));
       if (e?.exception_line) p.push("⚠" + String(e.exception_line).slice(0, 40));
       _g("wmSummary").textContent = p.length ? p.join(" | ") : (ja ? "文脈: 待機中" : "Context: idle");
+      _g("btnSetFocus").textContent = ja ? "目標" : "Focus";
       _g("btnWmDiag").textContent = ja ? "診断" : "Diagnose";
       _g("btnStuckTask").textContent = ja ? "タスク化" : "To Task";
       _g("btnStuckFix").textContent = ja ? "解決メモ" : "Save Fix";
@@ -1290,6 +1299,9 @@ details summary {
       } else _g("stuckMini").classList.add("hidden");
     } catch (_) {}
   }
+  _g("btnBriefing").onclick = async () => { const r = await api("/v1/briefing/morning", "POST", { kind: "manual", narrate: true, lang: uiLang, play_audio: _g("playAudio").checked }); if (r.reply) appendMsg("assistant", "[Briefing] " + r.reply); loadWorkingContext(); };
+  _g("btnClipboard").onclick = async () => { const r = await api("/v1/assist/clipboard", "POST", { instruction: "", mode: "auto", lang: uiLang, play_audio: _g("playAudio").checked }); if (r.reply) appendMsg("assistant", "[Clipboard] " + r.reply); loadWorkingContext(); loadCommitments(); };
+  _g("btnSetFocus").onclick = async () => { const g = window.prompt(uiLang === "ja" ? "今日の最優先目標:" : "Today's focus goal:"); if (!g || !g.trim()) return; const r = await api("/v1/briefing/focus", "POST", { focus_goal: g.trim(), status: "active", lang: uiLang }); if (r.reply) appendMsg("assistant", r.reply); loadWorkingContext(); };
   _g("btnWmReset").onclick = async () => { await api("/v1/memory/working_context/clear", "POST", { slot: "all" }); loadWorkingContext(); };
   _g("btnWmDiag").onclick = async () => { const r = await api("/v1/diagnostics/stuck/diagnose", "POST", { lang: uiLang }); if (r.reply) appendMsg("assistant", "[Diag] " + r.reply); loadWorkingContext(); };
   _g("btnStuckTask").onclick = async () => { if (!lastErr) return; await api("/v1/commitments", "POST", { title: String(lastErr.exception_line || "Fix error").slice(0, 80) + (lastErr.file_hint ? ` (${lastErr.file_hint})` : ""), source: "hud" }); loadCommitments(); };

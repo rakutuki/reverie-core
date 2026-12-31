@@ -263,6 +263,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_reset_context": "文脈リセット",
         "msg_context_reset": "作業文脈をリセットしました",
         "msg_diag_none": "直近のエラーはありません",
+        # Phase 12: morning briefing & safe clipboard assist
+        "btn_morning_briefing": "作戦会議",
+        "btn_clipboard_assist": "クリップボード補助",
+        "chat_briefing_loading": "作戦会議を準備中...",
+        "chat_clipboard_loading": "クリップボードを安全確認中...",
     },
     "en": {
         # Window & header
@@ -502,6 +507,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_reset_context": "Reset Context",
         "msg_context_reset": "Working context reset",
         "msg_diag_none": "No recent errors",
+        # Phase 12: morning briefing & safe clipboard assist
+        "btn_morning_briefing": "Briefing",
+        "btn_clipboard_assist": "Clipboard",
+        "chat_briefing_loading": "Preparing briefing...",
+        "chat_clipboard_loading": "Checking clipboard safely...",
     },
 }
 

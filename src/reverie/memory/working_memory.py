@@ -44,6 +44,8 @@ VALID_FINDING_ORIGINS: tuple[str, ...] = (
     "stuck_diagnosis",
     "screen_query",
     "daily_digest",
+    "clipboard_assist",
+    "morning_briefing",
 )
 
 _MAX_ENTITIES = 12
@@ -96,9 +98,10 @@ _CONSTRAINT_EN_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 _SAVE_LAST_FINDING_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (
-        r"(?:さっき|先ほど|今|直前|この|その)(?:の)?(?:調査|リサーチ|検索|診断|解析|ふりかえり|ダイジェスト|要約|結果|内容|レポート|やつ)(?:結果|内容|レポート)?.*(?:ノート|メモ|ファイル).*(?:保存|残し|書き出し)",
+        r"(?:さっき|先ほど|今|直前|この|その)(?:の)?(?:調査|リサーチ|検索|診断|解析|ふりかえり|ダイジェスト|要約|結果|内容|レポート|やつ|画面メモ|ブリーフィング)(?:結果|内容|レポート)?.*(?:ノート|メモ|ファイル).*(?:保存|残し|書き出し)",
+        r"(?:それ|これ|今の画面メモ|画面メモ|コピー内容)(?:を|も)?.*(?:ノート|メモ|ファイル)に?(?:保存|残し|書き出し)",
         r"(?:調査|リサーチ|診断|解析)(?:結果|レポート)(?:を)?(?:ノート|メモ)に(?:保存|残して)",
-        r"save\s+(?:the\s+|that\s+|this\s+|last\s+)?(?:research|diagnosis|report|digest|summary|result|findings?)\s+(?:to\s+)?(?:a\s+)?note",
+        r"save\s+(?:the\s+|that\s+|this\s+|last\s+)?(?:research|diagnosis|report|digest|summary|result|findings?|note|it|that|this)\s+(?:to\s+)?(?:a\s+)?note",
     )
 )
 
@@ -546,6 +549,7 @@ class WorkingMemoryScratchpad:
         query: str = "",
         lang: str = "ja",
         now_ts: float | None = None,
+        daily_focus_goal: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """NPU 1,600 文字予算内の Working Context Block (<= max_chars) を構築する。"""
         cap = max(0, int(max_chars))
@@ -557,6 +561,16 @@ class WorkingMemoryScratchpad:
         err = snap["last_error_context"]
         finding = snap["last_finding"]
 
+        focus_goal_str = _clean_text(str(daily_focus_goal or ""), max_len=80) if daily_focus_goal is not None else ""
+        if daily_focus_goal is None and self._db is not None and callable(getattr(self._db, "get_daily_focus_plan", None)):
+            try:
+                pdate = time.strftime("%Y-%m-%d", time.localtime(now))
+                plan = self._db.get_daily_focus_plan(pdate)
+                if isinstance(plan, dict) and plan.get("focus_goal") and str(plan.get("status") or "active") == "active":
+                    focus_goal_str = _clean_text(str(plan.get("focus_goal") or ""), max_len=80)
+            except Exception:
+                focus_goal_str = ""
+
         parts: list[str] = []
         used_error = False
 
@@ -565,8 +579,14 @@ class WorkingMemoryScratchpad:
             c_txt = " / ".join(constraints[:_MAX_CONSTRAINTS])
             parts.append(f"制約: {c_txt}" if str(lang).startswith("ja") else f"Rules: {c_txt}")
 
+        # 1.5) Today's pinned focus goal (if distinct from topic)
+        if focus_goal_str:
+            parts.append(
+                f"今日の目標: {focus_goal_str[:64]}" if str(lang).startswith("ja") else f"TodayFocus: {focus_goal_str[:64]}"
+            )
+
         # 2) Focus topic
-        if topic_str:
+        if topic_str and topic_str.lower() != focus_goal_str.lower():
             parts.append(f"話題: {topic_str[:70]}" if str(lang).startswith("ja") else f"Topic: {topic_str[:70]}")
 
         # 3) Error context if recent or query hints at error
@@ -595,6 +615,7 @@ class WorkingMemoryScratchpad:
 
         meta = {
             "working_topic": topic_str,
+            "daily_focus_goal": focus_goal_str,
             "active_constraints_count": len(constraints),
             "used_error_context": used_error and bool(block),
             "constraints": constraints,
