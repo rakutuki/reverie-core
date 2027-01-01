@@ -64,8 +64,13 @@ from reverie.agency.stuck_assist import (
 from reverie.avatar.avatar_service import AvatarAssetSecurityError, AvatarService
 from reverie.avatar.embodied_state import EmbodiedStateController
 from reverie.avatar.lipsync_synth import synthesize_text_lipsync_50hz
-from reverie.gui import launch_avatar_window, spawn_mascot_overlay
-from reverie.overlay.win32_overlay import OverlayConfig, load_overlay_config, save_overlay_config
+from reverie.gui import launch_avatar_window, spawn_mascot_overlay, spawn_mascot_overlay_3d
+from reverie.overlay.win32_overlay import (
+    VALID_OVERLAY_BACKENDS,
+    OverlayConfig,
+    load_overlay_config,
+    save_overlay_config,
+)
 from reverie.config import FORBIDDEN_LOCAL_PORT, PolicyConfig, ReverieConfig
 from reverie.memory.context_prewarmer import ContextPreWarmer
 from reverie.memory.corpus_taxonomy import CorpusRecallRouter
@@ -118,6 +123,11 @@ _MIN_SATELLITE_TOKEN_LEN = 24
 _UI_HUD_PATH = Path(__file__).resolve().parent / "ui_hud.html"
 _UI_AVATAR_PATH = Path(__file__).resolve().parent / "ui_avatar.html"
 _VRM_RUNTIME_JS_PATH = Path(__file__).resolve().parent / "vrm_webgl_lite.js"
+_NATUPY_LITE_JS_PATH = Path(__file__).resolve().parent / "natupy_lite.js"
+_NATUPY_VOLUMES = frozenset(
+    {"100", "200", "300", "400", "534.21", "635.07", "743.54", "859.93", "984.55"}
+)
+_NATUPY_CONDITIONS = frozenset({"none", "bra", "sports", "bikini"})
 _MESH_STATUS_KEYWORDS = (
     "デスクトップ",
     "desktop",
@@ -542,6 +552,8 @@ class ReverieDaemon:
         self._overlay_lock = threading.RLock()
         self._overlay_config: OverlayConfig = load_overlay_config(config.runtime_dir)
         self._overlay_proc: Any = None
+        self._overlay_active_backend: str = str(self._overlay_config.backend or "25d")
+        self._overlay_game_downgraded: bool = False
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -872,6 +884,7 @@ class ReverieDaemon:
                 },
             )
         self._last_power_saver_active = ps_active
+        self.sync_overlay_game_power_save(focus_state=focus_state)
 
         # Incremental Build / Error Log Watcher integration
         log_scan = self.scan_watched_logs_now(
@@ -1139,7 +1152,7 @@ class ReverieDaemon:
                 self._overlay_proc = None
             return False, None
 
-    def _terminate_overlay_process(self, *, grace_sec: float = 0.25) -> None:
+    def _terminate_overlay_process(self, *, grace_sec: float = 0.08) -> None:
         with self._overlay_lock:
             proc = self._overlay_proc
             self._overlay_proc = None
@@ -1154,21 +1167,136 @@ class ReverieDaemon:
             if proc.poll() is None:
                 proc.terminate()
                 try:
-                    proc.wait(timeout=0.5)
+                    proc.wait(timeout=0.09)
                 except Exception:
                     proc.kill()
                     try:
-                        proc.wait(timeout=0.5)
+                        proc.wait(timeout=0.09)
                     except Exception:
                         pass
         except Exception:
             pass
+
+    def _spawn_overlay_backend(self, backend: str, *, locked: bool) -> str | None:
+        """Spawn the requested overlay backend process (`25d` or `3d_vrm`)."""
+        eff = "3d_vrm" if str(backend) == "3d_vrm" else "25d"
+        if self._stop_event.is_set():
+            return None
+        if eff == "3d_vrm":
+            proc = spawn_mascot_overlay_3d(
+                host=self._bound_host,
+                port=self._bound_port,
+                runtime_dir=self.config.runtime_dir,
+                locked=locked,
+            )
+            tag = "win32_overlay_3d"
+        else:
+            proc = spawn_mascot_overlay(
+                host=self._bound_host,
+                port=self._bound_port,
+                runtime_dir=self.config.runtime_dir,
+                locked=locked,
+            )
+            tag = "win32_overlay"
+        if proc is None:
+            return None
+        orphan = False
+        with self._overlay_lock:
+            if self._stop_event.is_set() or (
+                self._overlay_proc is not None and self._overlay_proc.poll() is None
+            ):
+                orphan = True
+            else:
+                self._overlay_proc = proc
+                self._overlay_active_backend = eff
+        if orphan:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.09)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.09)
+                except Exception:
+                    pass
+            return None
+        return tag
+
+    def sync_overlay_game_power_save(
+        self,
+        *,
+        focus_state: str | None = None,
+        spawn_process: bool = True,
+    ) -> dict[str, Any]:
+        """Auto-fallback 3D VRM overlay -> 2.5D during IMMERSIVE_LOCK (0 MB 3D VRAM/RAM) and restore after."""
+        eff_focus = str(focus_state or self.fsm.current_state or "")
+        av_cfg = self.avatar.get_state(
+            focus_state=eff_focus,
+            engram_status=self._last_engram_status,
+            hotkeys=self._get_hotkeys_status(),
+        ).get("config") or {}
+        auto_ps = bool(av_cfg.get("auto_power_save_in_game", True))
+        in_game = (eff_focus == IMMERSIVE_LOCK) and auto_ps
+
+        running, _pid = self._overlay_proc_status()
+        changed = False
+        with self._overlay_lock:
+            cfg_backend = str(self._overlay_config.backend or "25d")
+            enabled_now = bool(self._overlay_config.enabled)
+            locked_now = bool(self._overlay_config.locked)
+
+        if in_game and cfg_backend == "3d_vrm" and not self._overlay_game_downgraded:
+            changed = True
+            with self._overlay_lock:
+                self._overlay_game_downgraded = True
+                self._overlay_active_backend = "25d"
+            if running:
+                self.event_bus.publish("overlay_shutdown", {"reason": "game_power_save"})
+                self._terminate_overlay_process(grace_sec=0.04)
+            if spawn_process and (running or enabled_now):
+                self._spawn_overlay_backend("25d", locked=locked_now)
+        elif (not in_game) and self._overlay_game_downgraded:
+            changed = True
+            with self._overlay_lock:
+                self._overlay_game_downgraded = False
+                target_b = str(self._overlay_config.backend or "25d")
+                self._overlay_active_backend = target_b
+            if running and target_b == "3d_vrm":
+                self.event_bus.publish("overlay_shutdown", {"reason": "game_power_save_restore"})
+                self._terminate_overlay_process(grace_sec=0.04)
+            if spawn_process and (running or enabled_now) and target_b == "3d_vrm":
+                self._spawn_overlay_backend("3d_vrm", locked=locked_now)
+
+        status = self.get_overlay_status()
+        if changed:
+            self.event_bus.publish(
+                "overlay_state_updated",
+                {
+                    "reason": "game_power_save" if self._overlay_game_downgraded else "game_power_save_restore",
+                    "backend": status["backend"],
+                    "active_backend": status["active_backend"],
+                    "game_downgraded": status["game_downgraded"],
+                    "config": status["config"],
+                    "running": status["running"],
+                    "pid": status["pid"],
+                    "effective_avatar_mode": status["effective_avatar_mode"],
+                },
+            )
+        return status
 
     def get_overlay_status(self) -> dict[str, Any]:
         """Return Win32 desktop mascot overlay status (zero raw filesystem paths)."""
         running, pid = self._overlay_proc_status()
         with self._overlay_lock:
             cfg_dict = self._overlay_config.to_dict()
+            cfg_backend = str(cfg_dict.get("backend") or "25d")
+            game_down = bool(self._overlay_game_downgraded)
+            if game_down:
+                active_backend = "25d"
+            elif running:
+                active_backend = str(self._overlay_active_backend or cfg_backend)
+            else:
+                active_backend = cfg_backend
         av_state = self.avatar.get_state(
             focus_state=self.fsm.current_state,
             engram_status=self._last_engram_status,
@@ -1178,21 +1306,29 @@ class ReverieDaemon:
             "status": "ok",
             "running": running,
             "pid": pid,
+            "backend": cfg_backend,
+            "active_backend": active_backend,
+            "game_downgraded": game_down,
             "config": cfg_dict,
             "effective_avatar_mode": str(av_state.get("mode") or "procedural_2d"),
         }
 
-    def update_overlay_config(self, patch: dict[str, Any]) -> dict[str, Any]:
-        """Validate, persist, and broadcast overlay config updates."""
+    def update_overlay_config(self, patch: dict[str, Any], *, spawn_process: bool = True) -> dict[str, Any]:
+        """Validate, persist, hot-swap backend if running, and broadcast overlay config updates."""
         if not isinstance(patch, dict):
             raise ValueError("overlay config patch must be a JSON object")
-        allowed = {"enabled", "locked", "x", "y", "scale", "opacity", "hover_fade_when_locked"}
-        unknown = set(patch) - allowed
+        work_patch = dict(patch)
+        if "spawn_process" in work_patch:
+            spawn_process = bool(work_patch.pop("spawn_process"))
+        allowed = {"enabled", "locked", "x", "y", "scale", "opacity", "hover_fade_when_locked", "backend"}
+        unknown = set(work_patch) - allowed
         if unknown:
             raise ValueError(f"Unknown overlay config key(s): {sorted(unknown)}")
+        running_before, _ = self._overlay_proc_status()
         with self._overlay_lock:
+            prev_backend = str(self._overlay_config.backend or "25d")
             merged = self._overlay_config.to_dict()
-            for k, v in patch.items():
+            for k, v in work_patch.items():
                 if k in ("enabled", "locked", "hover_fade_when_locked"):
                     if not isinstance(v, bool):
                         raise ValueError(f"{k} must be a bool")
@@ -1205,11 +1341,33 @@ class ReverieDaemon:
                     if not isinstance(v, (int, float)) or isinstance(v, bool):
                         raise ValueError(f"{k} must be a number")
                     merged[k] = float(v)
+                elif k == "backend":
+                    bv = str(v or "").strip().lower()
+                    if bv not in VALID_OVERLAY_BACKENDS:
+                        raise ValueError(f"backend must be one of {VALID_OVERLAY_BACKENDS}, got {v!r}")
+                    merged[k] = bv
             self._overlay_config = save_overlay_config(merged, self.config.runtime_dir)
+            new_backend = str(self._overlay_config.backend or "25d")
+            locked_now = bool(self._overlay_config.locked)
+            if new_backend == "25d":
+                self._overlay_game_downgraded = False
+            if not self._overlay_game_downgraded:
+                self._overlay_active_backend = new_backend
+
+        if new_backend != prev_backend and running_before:
+            self.event_bus.publish("overlay_shutdown", {"reason": "backend_switch", "backend": new_backend})
+            self._terminate_overlay_process(grace_sec=0.04)
+            if spawn_process and not self._stop_event.is_set():
+                eff_target = "25d" if self._overlay_game_downgraded else new_backend
+                self._spawn_overlay_backend(eff_target, locked=locked_now)
+
         status = self.get_overlay_status()
         self.event_bus.publish(
             "overlay_state_updated",
             {
+                "backend": status["backend"],
+                "active_backend": status["active_backend"],
+                "game_downgraded": status["game_downgraded"],
                 "config": status["config"],
                 "running": status["running"],
                 "pid": status["pid"],
@@ -1253,51 +1411,17 @@ class ReverieDaemon:
                 merged["enabled"] = True
                 self._overlay_config = save_overlay_config(merged, self.config.runtime_dir)
                 locked_now = bool(self._overlay_config.locked)
-            av_mode = str(
-                self.avatar.get_state(
-                    focus_state=self.fsm.current_state,
-                    engram_status=self._last_engram_status,
-                ).get("mode")
-                or "procedural_2d"
-            )
-            if spawn_process and not self._stop_event.is_set():
-                if av_mode == "vrm_3d":
-                    raw_launch = launch_avatar_window(f"{self.base_url}/avatar?overlay=1")
-                    launched_mode = raw_launch.split(":", 1)[0] if isinstance(raw_launch, str) else "browser"
-                elif not running:
-                    proc = spawn_mascot_overlay(
-                        host=self._bound_host,
-                        port=self._bound_port,
-                        runtime_dir=self.config.runtime_dir,
-                        locked=locked_now,
-                    )
-                    if proc is not None:
-                        orphan = False
-                        with self._overlay_lock:
-                            if self._stop_event.is_set() or (
-                                self._overlay_proc is not None and self._overlay_proc.poll() is None
-                            ):
-                                orphan = True
-                            else:
-                                self._overlay_proc = proc
-                                launched_mode = "win32_overlay"
-                        if orphan:
-                            try:
-                                proc.terminate()
-                                proc.wait(timeout=0.5)
-                            except Exception:
-                                try:
-                                    proc.kill()
-                                    proc.wait(timeout=0.5)
-                                except Exception:
-                                    pass
+                cfg_backend = str(self._overlay_config.backend or "25d")
+            eff_target = "25d" if self._overlay_game_downgraded else cfg_backend
+            if spawn_process and not self._stop_event.is_set() and not running:
+                launched_mode = self._spawn_overlay_backend(eff_target, locked=locked_now)
         elif act == "close":
             with self._overlay_lock:
                 merged = self._overlay_config.to_dict()
                 merged["enabled"] = False
                 self._overlay_config = save_overlay_config(merged, self.config.runtime_dir)
             self.event_bus.publish("overlay_shutdown", {"reason": "user_close"})
-            self._terminate_overlay_process()
+            self._terminate_overlay_process(grace_sec=0.05)
 
         status = self.get_overlay_status()
         status["action"] = act
@@ -1309,6 +1433,9 @@ class ReverieDaemon:
                 "action": act,
                 "locked": bool(status["config"]["locked"]),
                 "enabled": bool(status["config"]["enabled"]),
+                "backend": status["backend"],
+                "active_backend": status["active_backend"],
+                "game_downgraded": status["game_downgraded"],
                 "reset_position": reset_position,
                 "config": status["config"],
                 "running": status["running"],
@@ -2117,6 +2244,26 @@ class ReverieDaemon:
             )
         )
         if has_overlay_noun:
+            has_ov_switch = any(
+                k in low
+                for k in (
+                    "切り替え",
+                    "切替",
+                    "にして",
+                    "に戻して",
+                    "変更",
+                    "switch",
+                    "use ",
+                    "to 3d",
+                    "to 2.5d",
+                    "to 2d",
+                )
+            )
+            if has_ov_switch:
+                if any(k in low for k in ("2.5d", "25d", "2d")):
+                    return {"kind": "overlay_backend", "backend": "25d"}
+                if any(k in low for k in ("3d", "vrm")):
+                    return {"kind": "overlay_backend", "backend": "3d_vrm"}
             if any(
                 k in low
                 for k in (
@@ -2214,6 +2361,28 @@ class ReverieDaemon:
         explicit_play_audio: bool | None = None,
     ) -> dict[str, Any]:
         kind = str(intent.get("kind") or "")
+        if kind == "overlay_backend":
+            target_backend = str(intent.get("backend") or "25d")
+            ov = self.update_overlay_config({"backend": target_backend}, spawn_process=spawn_overlay)
+            reply = (
+                "了解、透過デスクトップマスコットを 3D VRM オーバーレイ（D3D11 + DirectComposition）に切り替えたよ！"
+                if target_backend == "3d_vrm"
+                else "了解、透過デスクトップマスコットを軽量 2.5D オーバーレイに戻したよ。"
+            )
+            tts_meta = self._dispatch_partner_reply_speech(
+                reply,
+                emotion="cheerful",
+                focus_state=focus_state,
+                explicit_play_audio=explicit_play_audio,
+            )
+            return {
+                "status": "ok",
+                "route": "avatar_overlay_manage",
+                "reply": reply,
+                "emotion": "cheerful",
+                "tts": tts_meta,
+                "overlay_status": ov,
+            }
         if kind == "overlay_action":
             act = str(intent.get("action") or "toggle")
             ov = self.handle_overlay_action(act, spawn_process=spawn_overlay)
@@ -4191,6 +4360,52 @@ class ReverieDaemon:
                             HTTPStatus.OK,
                             _VRM_RUNTIME_JS_PATH.read_bytes(),
                             "application/javascript; charset=utf-8",
+                        )
+                        return
+
+                    if path == "/v1/avatar/natupy_lite.js":
+                        if not _NATUPY_LITE_JS_PATH.is_file():
+                            self._send_json(
+                                HTTPStatus.NOT_FOUND,
+                                {"error": "natupy_lite_missing", "message": "natupy_lite.js not found."},
+                            )
+                            return
+                        self._send_binary(
+                            HTTPStatus.OK,
+                            _NATUPY_LITE_JS_PATH.read_bytes(),
+                            "application/javascript; charset=utf-8",
+                        )
+                        return
+
+                    if path == "/v1/avatar/natupy_coeff":
+                        raw_vols = query.get("volume") or []
+                        raw_conds = query.get("condition") or []
+                        vol = str(raw_vols[0]).strip() if len(raw_vols) == 1 else ""
+                        cond = str(raw_conds[0]).strip() if len(raw_conds) == 1 else ""
+                        if vol not in _NATUPY_VOLUMES or cond not in _NATUPY_CONDITIONS:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                {
+                                    "error": "invalid_natupy_coeff_params",
+                                    "message": "Invalid volume or condition parameter.",
+                                },
+                            )
+                            return
+                        coeff_dir = (Path(daemon.config.runtime_dir) / "natupy_coeffs").resolve(strict=False)
+                        target = (coeff_dir / f"{vol}_{cond}.json").resolve(strict=False)
+                        if target.parent != coeff_dir or target.is_symlink() or not target.is_file():
+                            self._send_json(
+                                HTTPStatus.NOT_FOUND,
+                                {
+                                    "error": "natupy_coeff_not_found",
+                                    "message": "Requested coefficient file is not installed.",
+                                },
+                            )
+                            return
+                        self._send_binary(
+                            HTTPStatus.OK,
+                            target.read_bytes(),
+                            "application/json; charset=utf-8",
                         )
                         return
 

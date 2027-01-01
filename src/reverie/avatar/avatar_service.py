@@ -1814,6 +1814,35 @@ class AvatarService:
             self._vrm_available = vrm_available
 
             cfg = self._config.to_dict()
+            local_raw = self._read_local_config_locked()
+            raw_bp = local_raw.get("bust_physics")
+            if isinstance(raw_bp, dict):
+                bp_out: dict[str, Any] = {}
+                if isinstance(raw_bp.get("enabled"), bool):
+                    bp_out["enabled"] = raw_bp["enabled"]
+                if raw_bp.get("volume") is not None:
+                    v_str = str(raw_bp["volume"]).strip()
+                    if v_str in {"100", "200", "300", "400", "534.21", "635.07", "743.54", "859.93", "984.55"}:
+                        bp_out["volume"] = v_str
+                if isinstance(raw_bp.get("condition"), str):
+                    c_str = raw_bp["condition"].strip().lower()
+                    if c_str in {"auto", "none", "bra", "sports", "bikini"}:
+                        bp_out["condition"] = c_str
+                for src_k, dst_k, lo, hi in (
+                    ("softness", "softness", 1.0, 2.0),
+                    ("damping", "damping", 0.25, 1.0),
+                    ("height_scale", "heightScale", 0.3, 2.0),
+                    ("heightScale", "heightScale", 0.3, 2.0),
+                    ("max_pitch_deg", "maxPitchDeg", 1.0, 30.0),
+                    ("maxPitchDeg", "maxPitchDeg", 1.0, 30.0),
+                    ("max_yaw_deg", "maxYawDeg", 1.0, 25.0),
+                    ("maxYawDeg", "maxYawDeg", 1.0, 25.0),
+                ):
+                    val = raw_bp.get(src_k)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and lo <= float(val) <= hi:
+                        bp_out[dst_k] = float(val)
+                if bp_out:
+                    cfg["bust_physics"] = bp_out
             power = self.compute_effective_power_state(focus_state, engram_status)
             mode = self._resolve_effective_mode(profile, cfg, power)
             return {

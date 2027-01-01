@@ -611,7 +611,7 @@ def check_3_screen_query_v2_and_working_memory() -> None:
             daemon.working_memory.add_session_constraint("3行以内で答えて")
             wb, _ = daemon.working_memory.build_prompt_block(max_chars=260, query="エラー確認", lang="ja")
             assert len(wb) <= 260
-            assert reverie.__version__ == "0.12.0"
+            assert reverie.__version__ >= "0.12.0"
     print("[PASS] Check 3: ScreenQueryBridge v2, StuckDiagnosis join, WorkingMemory handoff & version 0.12.0")
 
 

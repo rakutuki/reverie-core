@@ -25,7 +25,7 @@ goto parse_args
 :args_done
 
 echo ========================================================
-echo  reverie-core v0.12.0 Setup / Verification
+echo  reverie-core v0.13.0 Setup / Verification
 echo ========================================================
 
 if "%VERIFY_ONLY%"=="1" goto do_verify

@@ -97,7 +97,7 @@ const A = {
   resolvedProfile: "", layers: [], rig: {}, profiles: [], power: false, overlay: false,
   lang: (navigator.language || "").toLowerCase().startsWith("ja") ? "ja" : "en",
   brainState: "standalone_demo",
-  cfg: { profile: "", outfit: "maid", background: "dark", headdress: true, choker: true, mode: "auto" }
+  cfg: { profile: "", outfit: "maid", background: "dark", headdress: true, choker: true, mode: "auto", bust_physics: null }
 };
 const VIEW = { x: 0, y: 0, z: 1 };
 const I18N = {
@@ -381,7 +381,7 @@ function resizeCanvas() {
 window.addEventListener("resize", resizeCanvas);
 
 /* ===== on-demand WebGL2 VRM runtime ===== */
-let vrmScriptP = null, vrmRenderer = null, vrmLoadedUrl = "", vrmLoadSeq = 0;
+let vrmScriptP = null, natuPyScriptP = null, vrmRenderer = null, vrmLoadedUrl = "", vrmLoadSeq = 0;
 function ensureVrmRuntime() {
   if (window.ReverieVrmLite && window.ReverieVrmLite.VrmStageRenderer) return Promise.resolve(window.ReverieVrmLite);
   if (vrmScriptP) return vrmScriptP;
@@ -394,6 +394,33 @@ function ensureVrmRuntime() {
     document.head.appendChild(s);
   });
   return vrmScriptP;
+}
+function ensureNatuPyRuntime() {
+  if (window.ReverieNatuPyLite && window.ReverieNatuPyLite.BustPhysicsDriver) return Promise.resolve(window.ReverieNatuPyLite);
+  if (natuPyScriptP) return natuPyScriptP;
+  natuPyScriptP = new Promise(res => {
+    const s = document.createElement("script");
+    s.src = "/v1/avatar/natupy_lite.js";
+    s.async = true;
+    s.onload = () => res(window.ReverieNatuPyLite || null);
+    s.onerror = () => { natuPyScriptP = null; res(null); };
+    document.head.appendChild(s);
+  });
+  return natuPyScriptP;
+}
+function inferBustCondition(url) {
+  const p = activeProfileObj();
+  const s = [A.resolvedProfile, A.cfg.profile, p && p.label, url, A.cfg.outfit].filter(Boolean).join(" ").toLowerCase();
+  if (/swim|bikini/.test(s)) return "bikini";
+  if (/\b(bare|none)\b/.test(s)) return "none";
+  if (/base|inner|tee|shirt|casual/.test(s)) return "bra";
+  if (/maid|dress|uniform|sports|suit/.test(s)) return "sports";
+  return "sports";
+}
+function buildBustPhysicsCfg(url) {
+  const ov = (A.cfg.bust_physics && typeof A.cfg.bust_physics === "object") ? A.cfg.bust_physics : {};
+  const cond = (typeof ov.condition === "string" && ov.condition && ov.condition !== "auto") ? ov.condition : inferBustCondition(url);
+  return Object.assign({ enabled: true, volume: 400, softness: 1.0, damping: 1.0 }, ov, { condition: cond });
 }
 function disposeVrm() {
   vrmLoadSeq++;
@@ -458,7 +485,14 @@ async function activateVrm() {
       vrmCv.replaceWith(nc); vrmCv = nc;
     }
     tmp = new lite.VrmStageRenderer(vrmCv);
+    const bpP = ensureNatuPyRuntime();
     await tmp.loadFromUrl(url);
+    if (seq !== vrmLoadSeq) { tmp.dispose(); return false; }
+    const np = await bpP;
+    if (seq !== vrmLoadSeq) { tmp.dispose(); return false; }
+    if (np && typeof tmp.configureBustPhysics === "function") {
+      try { await tmp.configureBustPhysics(buildBustPhysicsCfg(url)); } catch (e) { /* graceful degrade */ }
+    }
     if (seq !== vrmLoadSeq) { tmp.dispose(); return false; }
     vrmRenderer = tmp; vrmLoadedUrl = url; tmp = null;
     cv.hidden = true; vrmCv.hidden = false;
@@ -554,6 +588,7 @@ function mergeCfg(c) {
   if (c.choker !== undefined) A.cfg.choker = !!c.choker;
   const rm = c.render_mode !== undefined ? c.render_mode : c.mode;
   if (typeof rm === "string") A.cfg.mode = rm;
+  if (c.bust_physics && typeof c.bust_physics === "object") A.cfg.bust_physics = c.bust_physics;
   return oldMode !== A.cfg.mode || oldProf !== A.cfg.profile;
 }
 function applyCatalog(cat) {
@@ -664,13 +699,23 @@ $("chkHead").addEventListener("change", e => postConfig({ headdress: e.target.ch
 $("selMode").addEventListener("change", e => postSelect({ mode: e.target.value }));
 
 /* ===== emotion / gaze ===== */
+const EMO_IMPULSE = {
+  happy: [0, -2.2, 0.9, 0.14], cheerful: [0, -2.4, 1.0, 0.14], sparkle: [0, -2.4, 1.0, 0.14], excited: [0, -2.8, 1.1, 0.14],
+  surprised: [0, -3.2, -1.6, 0.12], sad: [0, 1.3, -0.5, 0.22], worried: [0, 1.2, -0.4, 0.2],
+  sleepy: [0, 1.1, -0.4, 0.24], teary: [0, 1.3, -0.5, 0.22], angry: [0, -1.8, 1.0, 0.13], proud: [0, -1.6, 0.8, 0.14]
+};
 function setEmotion(name) {
   name = String(name || "").toLowerCase();
   if (!(name in EMO)) return;
+  const changed = name !== V.emoName;
   emoT = Object.assign({}, NEUTRAL, EMO[name]);
   V.emoName = name;
   V.emoUntil = name === "neutral" ? 0 : performance.now() + 30000;
   if (name === "cheerful" || name === "sparkle" || name === "excited") V.starTimer = 1.8;
+  if (changed && vrmRenderer && typeof vrmRenderer.addBodyImpulse === "function" && EMO_IMPULSE[name]) {
+    const im = EMO_IMPULSE[name];
+    vrmRenderer.addBodyImpulse(im[0], im[1], im[2], im[3]);
+  }
 }
 function setGaze(xy) {
   if (!Array.isArray(xy) || xy.length < 2) return;

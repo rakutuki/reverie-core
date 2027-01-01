@@ -32,6 +32,18 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Start the overlay with OS-level click-through lock enabled.",
     )
+    parser.add_argument(
+        "--3d",
+        dest="force_3d",
+        action="store_true",
+        help="Launch the D3D11 + DirectComposition 3D VRM overlay (`reverie.overlay_3d`).",
+    )
+    parser.add_argument(
+        "--25d",
+        dest="force_25d",
+        action="store_true",
+        help="Force the lightweight 2.5D GDI+ overlay regardless of saved backend.",
+    )
     return parser
 
 
@@ -50,6 +62,16 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_overlay_config(runtime_dir)
     if args.locked:
         cfg.locked = True
+    if args.force_3d or (not args.force_25d and cfg.backend == "3d_vrm"):
+        from reverie.overlay_3d.__main__ import main as main_3d
+
+        pass_argv = ["--host", str(args.host), "--port", str(int(args.port))]
+        if runtime_dir is not None:
+            pass_argv.extend(["--runtime-dir", str(runtime_dir)])
+        if args.locked:
+            pass_argv.append("--locked")
+        return main_3d(pass_argv)
+
     overlay = Win32MascotOverlay(
         host=args.host,
         port=args.port,

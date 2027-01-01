@@ -1021,6 +1021,20 @@ class ReverieNativePartnerApp:
 
         row_ov2 = ttk.Frame(c_act, style="Card.TFrame")
         row_ov2.pack(fill="x", pady=(2, 2))
+        self.lbl_overlay_backend = ttk.Label(row_ov2, text="", style="Card.TLabel")
+        self.lbl_overlay_backend.pack(side="left", padx=(0, 4))
+        self.var_overlay_backend = tk.StringVar(value="2.5D")
+        self.cmb_overlay_backend = ttk.Combobox(
+            row_ov2,
+            textvariable=self.var_overlay_backend,
+            values=("2.5D", "3D VRM"),
+            state="readonly",
+            width=8,
+            style="Dark.TCombobox",
+        )
+        self.cmb_overlay_backend.pack(side="left", padx=(0, 8))
+        self.cmb_overlay_backend.bind("<<ComboboxSelected>>", lambda _e: self._on_overlay_backend_selected())
+
         self.lbl_overlay_scale = ttk.Label(row_ov2, text="", style="Card.TLabel")
         self.lbl_overlay_scale.pack(side="left", padx=(0, 6))
         self.var_overlay_scale = tk.StringVar(value="100%")
@@ -1571,6 +1585,7 @@ class ReverieNativePartnerApp:
             (self.chk_vrm_game_downgrade, "chk_vrm_game_downgrade"),
             (self.btn_overlay_toggle, "btn_overlay_toggle"),
             (self.btn_overlay_lock_toggle, "btn_overlay_lock_toggle"),
+            (self.lbl_overlay_backend, "lbl_overlay_backend"),
             (self.lbl_overlay_scale, "lbl_overlay_scale"),
             (self.btn_overlay_reset_pos, "btn_overlay_reset_pos"),
             (self.chk_overlay_hover_fade, "chk_overlay_hover_fade"),
@@ -2768,6 +2783,8 @@ class ReverieNativePartnerApp:
             self.var_overlay_hover_fade.set(bool(merged_cfg.get("hover_fade_when_locked", True)))
             raw_sc = _as_float(merged_cfg.get("scale"), 1.0)
             self.var_overlay_scale.set(_scale_to_combo_label(raw_sc if raw_sc is not None else 1.0))
+            raw_bk = str(merged_cfg.get("backend") or state.get("backend") or "25d").lower()
+            self.var_overlay_backend.set("3D VRM" if raw_bk == "3d_vrm" else "2.5D")
         finally:
             self._updating_vars = False
         self._render_overlay_badge()
@@ -2831,6 +2848,23 @@ class ReverieNativePartnerApp:
                 "/v1/overlay/config", method="POST", payload={"hover_fade_when_locked": val}
             ),
             lambda res, err: self._set_feedback(self.lbl_partner_feedback, res, err),
+        )
+
+    def _on_overlay_backend_selected(self) -> None:
+        if self._updating_vars:
+            return
+        bk = "3d_vrm" if self.var_overlay_backend.get() == "3D VRM" else "25d"
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self._set_feedback(self.lbl_partner_feedback, res, err)
+            if err is None and res and res[0] == 200 and isinstance(res[1], dict):
+                self._apply_overlay_state(res[1])
+
+        self._run_async(
+            lambda: self.http.request_json(
+                "/v1/overlay/config", method="POST", payload={"backend": bk}
+            ),
+            _done,
         )
 
     def _on_overlay_scale_selected(self) -> None:
@@ -3905,7 +3939,7 @@ def run_headless_self_check() -> dict[str, Any]:
                     200,
                     {
                         "status": "ok",
-                        "version": "0.12.0",
+                        "version": "0.13.0",
                         "focus_state": "MICRO_PAUSE",
                         "active_project": "demo-project",
                         "policy": {

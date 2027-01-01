@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Reverie — Ambient Companion HUD v0.12.0</title>
+<title>Reverie — Ambient Companion HUD v0.13.0</title>
 <style>
 :root {
   --bg: #0b0f1a;
@@ -304,7 +304,7 @@ details summary {
     <div class="brand">
       <span id="connDot" class="dot"></span>
       <span>Reverie</span>
-      <span class="badge ver">v0.12.0</span>
+      <span class="badge ver">v0.13.0</span>
       <span id="focusBadge" class="badge">MICRO_PAUSE</span>
       <span id="embodiedBadge" class="badge hidden"></span>
       <span id="projectBadge" class="badge">project: -</span>
@@ -327,6 +327,10 @@ details summary {
       <div class="pill-group" role="group" aria-label="Observation Mode">
         <button class="pill active" data-obs="metadata_only" type="button">Meta</button>
         <button class="pill" data-obs="ambient_screen_learn" type="button">Screen Learn</button>
+      </div>
+      <div class="pill-group" role="group" aria-label="Overlay Backend">
+        <button class="pill active" data-ovbk="25d" type="button">2.5D</button>
+        <button class="pill" data-ovbk="3d_vrm" type="button">3D VRM</button>
       </div>
     </div>
   </div>
@@ -783,6 +787,13 @@ details summary {
     renderUnlockBadge();
   }, 1000);
 
+  function syncOverlayUI(ov) {
+    const bk = (ov && ((ov.config && ov.config.backend) || ov.backend)) || "25d";
+    document.querySelectorAll("[data-ovbk]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.ovbk === bk);
+    });
+  }
+
   async function refreshAll() {
     try {
       const st = await api("/v1/status");
@@ -802,6 +813,7 @@ details summary {
       loadJobs();
       loadCommitments();
       loadWorkingContext();
+      api("/v1/overlay/status").then(syncOverlayUI).catch(() => {});
     } catch (_) {
       document.getElementById("connDot").classList.remove("online");
     }
@@ -1077,6 +1089,13 @@ details summary {
     };
   });
 
+  document.querySelectorAll("[data-ovbk]").forEach((btn) => {
+    btn.onclick = async () => {
+      const res = await api("/v1/overlay/config", "POST", { backend: btn.dataset.ovbk });
+      syncOverlayUI(res);
+    };
+  });
+
   document.getElementById("precheckSelect").onchange = async (e) => {
     const res = await api("/v1/policy", "POST", { precheck_mode: e.target.value });
     syncPolicyUI(res.policy, res.active_unlocks);
@@ -1330,6 +1349,10 @@ details summary {
           renderEmbodied(d);
           return;
         }
+        if (nm === "overlay_state_updated") {
+          syncOverlayUI(d);
+          return;
+        }
         if (nm === "commitment_updated" || nm === "commitment_reminder") {
           loadCommitments();
           if (nm === "commitment_reminder" && d.message) {
@@ -1380,7 +1403,7 @@ details summary {
      "translate", "partner_reply", "ambient_proposal", "state_change",
      "policy_change", "privacy_unlock_change", "sleep_consolidated", "build_log_error", "ambient_murmur",
      "embodied_state", "commitment_updated", "commitment_reminder", "stuck_diagnosis_ready", "working_context_updated",
-     "avatar_state_change", "tts_speech_chunk", "tts_stop", "stop_tts", "barge_in", "tts_stopped", "ui_prefs_updated"].concat(P2_EVENTS).forEach((t) => {
+     "avatar_state_change", "overlay_state_updated", "tts_speech_chunk", "tts_stop", "stop_tts", "barge_in", "tts_stopped", "ui_prefs_updated"].concat(P2_EVENTS).forEach((t) => {
       es.addEventListener(t, onPayload);
     });
     es.onerror = () => {

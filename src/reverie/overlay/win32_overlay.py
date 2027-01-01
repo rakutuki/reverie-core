@@ -171,6 +171,7 @@ _OPACITY_MAX = 1.0
 _HOVER_FADE_ALPHA = 72
 
 _OVERLAY_CONFIG_FILENAME = "overlay.local.json"
+VALID_OVERLAY_BACKENDS = ("25d", "3d_vrm")
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +346,7 @@ class OverlayConfig:
     scale: float = 1.0
     opacity: float = 0.96
     hover_fade_when_locked: bool = True
+    backend: str = "25d"
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
@@ -354,6 +356,8 @@ class OverlayConfig:
         self.scale = round(_clamp_float(self.scale, _SCALE_MIN, _SCALE_MAX, 1.0), 3)
         self.opacity = round(_clamp_float(self.opacity, _OPACITY_MIN, _OPACITY_MAX, 0.96), 3)
         self.hover_fade_when_locked = bool(self.hover_fade_when_locked)
+        raw_b = str(self.backend or "25d").strip().lower()
+        self.backend = raw_b if raw_b in VALID_OVERLAY_BACKENDS else "25d"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -364,12 +368,15 @@ class OverlayConfig:
             "scale": float(self.scale),
             "opacity": float(self.opacity),
             "hover_fade_when_locked": bool(self.hover_fade_when_locked),
+            "backend": str(self.backend),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> OverlayConfig:
         if not isinstance(data, Mapping):
             return cls()
+        raw_b = str(data.get("backend") or "25d").strip().lower()
+        backend = raw_b if raw_b in VALID_OVERLAY_BACKENDS else "25d"
         return cls(
             enabled=bool(data.get("enabled", False)),
             locked=bool(data.get("locked", False)),
@@ -378,6 +385,7 @@ class OverlayConfig:
             scale=_clamp_float(data.get("scale", 1.0), _SCALE_MIN, _SCALE_MAX, 1.0),
             opacity=_clamp_float(data.get("opacity", 0.96), _OPACITY_MIN, _OPACITY_MAX, 0.96),
             hover_fade_when_locked=bool(data.get("hover_fade_when_locked", True)),
+            backend=backend,
         )
 
 
